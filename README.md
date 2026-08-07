@@ -1,88 +1,96 @@
 # Codex Token Monitor
 
-> Questo progetto è stato pensato con amore da [kappu72@gmail.com](mailto:kappu72@gmail.com) e realizzato da Codex.
+> This project was lovingly conceived by [kappu72@gmail.com](mailto:kappu72@gmail.com) and built by Codex.
 
-Un archivio SQLite completo delle chat Codex locali con widget macOS da barra
-menu. Il widget mostra il consumo e il costo token API delle ultime cinque chat
-attive e il dettaglio per prompt, inclusi modello, reasoning effort e velocita
-usati per ogni domanda; il database conserva
-anche i dati necessari per viste future. L'interfaccia usa una finestra ampia,
-caratteri grandi, contrasto elevato e numeri completi con separatori delle
-migliaia per facilitare la lettura.
+A comprehensive SQLite archive of local Codex chats with a macOS menu bar
+widget. The widget shows the API token usage and cost of the five most recent
+active chats, with per-prompt details including the model, reasoning effort, and
+speed used for each question; the database also preserves the data needed for
+future views. The interface uses a wide window, large fonts, high contrast, and
+full numbers with thousands separators to make it easier to read.
 
-## Come funziona
+## How it works
 
-- Legge `~/.codex/state_5.sqlite` **in sola lettura** e conserva l'intera riga
-  di metadati di ogni thread, incluse chat principali e subagent.
-- Archivia ogni record originale dei rollout JSONL in `rollout_events.raw_json`:
-  messaggi, contesti, tool call/output, reasoning cifrato, allegati, compaction,
-  eventi applicativi e checkpoint token.
-- Normalizza messaggi, tool, checkpoint token, prompt completi, tool dinamici e
-  relazioni parent/child in tabelle indicizzate.
-- Calcola il consumo di un prompt come differenza tra due checkpoint cumulativi.
-- Riconcilia ogni chiamata modello con `last_token_usage` e calcola il costo in
-  USD usando il listino OpenAI versionato. Input non in cache, cache read, cache
-  write e output restano voci separate; i token di reasoning, gia compresi
-  nell'output, non vengono addebitati due volte.
-- Applica la maggiorazione long-context per singola chiamata sopra 272.000 token
-  di input e conserva ogni riga di calcolo con tariffa e classe di contesto.
-- Usa aritmetica intera in pico-dollari (`1 USD = 10^12 pico-USD`): nessun
-  arrotondamento interviene nel calcolo o nella somma. La UI conserva fino a
-  dodici decimali, la stessa precisione pico-USD del database.
-- Se modello, velocita o telemetria non sono riconciliabili, registra `N/D` e
-  non presume alcuna tariffa. Il totale chat viene marcato `Parziale` finche
-  almeno una domanda non ha un costo esatto.
-- Scrive esclusivamente nel proprio database locale, senza modificare Codex:
+- Reads `~/.codex/state_5.sqlite` **in read-only mode** and preserves the entire
+  metadata row for each thread, including main chats and subagents.
+- Archives every original JSONL rollout record in `rollout_events.raw_json`:
+  messages, contexts, tool calls/outputs, encrypted reasoning, attachments,
+  compaction, application events, and token checkpoints.
+- Normalizes messages, tools, token checkpoints, full prompts, dynamic tools,
+  and parent/child relationships into indexed tables.
+- Calculates a prompt's usage as the difference between two cumulative
+  checkpoints.
+- Detects parent history replicated at the beginning of subagent and fork
+  rollouts: it preserves that history in the raw archive, but does not project
+  it again as child prompts, messages, tools, or usage.
+- Identifies semantically identical checkpoints found in different rollouts and
+  uses only one for tokens and costs; copies remain traceable for auditing.
+- Reconciles every model call with `last_token_usage` and calculates its USD
+  cost using the versioned OpenAI price list. Uncached input, cache reads, cache
+  writes, and output remain separate line items; reasoning tokens, which are
+  already included in the output, are not charged twice.
+- Applies the long-context surcharge to each individual call above 272,000 input
+  tokens and preserves every calculation row with its rate and context class.
+- Uses integer arithmetic in pico-dollars (`1 USD = 10^12 pico-USD`): no
+  rounding occurs during calculation or aggregation. The UI preserves up to
+  twelve decimal places, matching the database's pico-USD precision.
+- If the model, speed, or telemetry cannot be reconciled, records `N/D` and does
+  not assume a rate. The chat total is marked `Parziale` until every question
+  has an exact cost.
+- Writes exclusively to its own local database without modifying Codex:
   `~/Library/Application Support/Codex Token Monitor/usage.sqlite3`.
-- Mantiene anche lo storico delle diverse versioni dei metadati di un thread.
-- Protegge la directory con permessi `0700` e database/WAL con `0600`.
+- Also preserves the history of different versions of a thread's metadata.
+- Protects the directory with `0700` permissions and the database/WAL with
+  `0600`.
 
-Il formato dei transcript è dichiarato da OpenAI come non stabile. Per questo
-il collector isola la compatibilità in un solo file e il widget usa esclusivamente
-il nostro schema SQLite stabile. La versione corrente dello schema è `4`.
+OpenAI declares the transcript format unstable. The collector therefore
+isolates compatibility logic in a single file, while the widget relies solely
+on our stable SQLite schema. The current schema version is `5`.
 
-## Dati archiviati
+## Archived data
 
-- `chats`: indice compatto usato dal widget.
-- `prompts`: prompt completo, contesto del turno, modello, reasoning effort,
-  service tier e consumo derivato.
-- `rollout_events`: copia integrale di ogni record JSONL, con indici comuni.
-- `message_events`, `tool_events`, `token_checkpoints`: proiezioni normalizzate
-  che puntano al record integrale.
-- `thread_snapshots`, `thread_state_history`: metadati completi presenti nel DB
-  Codex, correnti e storici.
-- `spawn_edges`, `dynamic_tools`: gerarchia agenti e strumenti dinamici.
-- `pricing_rates`: snapshot versionato del listino ufficiale in USD per milione
-  di token, con URL sorgente e data di acquisizione.
-- `prompt_costs`: esito rigoroso del calcolo per domanda e costi interi in
-  pico-dollari; conserva anche il motivo quando il costo e `N/D`.
-- `cost_line_items`: una riga verificabile per ogni chiamata modello, con token,
-  classe short/long, tariffe applicate e costi per componente.
-- `rollout_imports`, `source_state`: audit e stato dell'import incrementale.
+- `chats`: compact index used by the widget.
+- `prompts`: full prompt, turn context, model, reasoning effort, service tier,
+  and derived usage.
+- `rollout_events`: complete copy of every JSONL record, with common indexes and
+  an indication of rows replicated from the parent.
+- `message_events`, `tool_events`, `token_checkpoints`: normalized projections
+  that point to the complete record; checkpoints preserve fingerprints and a
+  reference to the canonical cross-file event, if any.
+- `thread_snapshots`, `thread_state_history`: complete current and historical
+  metadata from the Codex database.
+- `spawn_edges`, `dynamic_tools`: agent hierarchy and dynamic tools.
+- `pricing_rates`: versioned snapshot of the official price list in USD per
+  million tokens, with source URL and acquisition date.
+- `prompt_costs`: rigorous per-question calculation result and integer costs in
+  pico-dollars; also preserves the reason when the cost is `N/D`.
+- `cost_line_items`: one verifiable row for every model call, with tokens,
+  short/long context class, applied rates, and per-component costs.
+- `rollout_imports`, `source_state`: incremental import audit and state.
 
-Il database contiene quindi anche prompt completi, risposte, output dei tool e
-percorsi locali. Può includere dati riservati o segreti comparsi nelle chat: non
-va sincronizzato su cloud, allegato a ticket o incluso in backup non cifrati.
+The database therefore also contains full prompts, responses, tool outputs, and
+local paths. It may include confidential data or secrets that appeared in
+chats: do not sync it to the cloud, attach it to tickets, or include it in
+unencrypted backups.
 
-## Prerequisiti
+## Prerequisites
 
-Codex Token Monitor si compila e funziona interamente in locale. Prima di
-installarlo servono:
+Codex Token Monitor builds and runs entirely locally. Before installing it, you
+need:
 
-- **macOS 14 Sonoma o successivo**. L'app non supporta Windows o Linux.
-- **Codex installato e già utilizzato almeno una volta in locale**. Prima
-  dell'installazione apri Codex e completa almeno una task: il monitor deve
-  trovare `~/.codex/state_5.sqlite` oppure
-  `~/.codex/sqlite/state_5.sqlite`.
-- **Xcode Command Line Tools**, che forniscono il compilatore Swift, gli SDK di
-  macOS e Python 3 usato dal collector. Per installarli:
+- **macOS 14 Sonoma or later**. The app does not support Windows or Linux.
+- **Codex installed and used locally at least once**. Before installation, open
+  Codex and complete at least one task: the monitor must be able to find
+  `~/.codex/state_5.sqlite` or `~/.codex/sqlite/state_5.sqlite`.
+- **Xcode Command Line Tools**, which provide the Swift compiler, macOS SDKs,
+  and the Python 3 interpreter used by the collector. To install them:
 
   ```bash
   xcode-select --install
   ```
 
-  Se macOS risponde che sono già installati, non occorre fare altro. Puoi
-  controllare l'ambiente con:
+  If macOS reports that they are already installed, no further action is
+  required. You can check your environment with:
 
   ```bash
   xcode-select -p
@@ -90,100 +98,98 @@ installarlo servono:
   /usr/bin/python3 --version
   ```
 
-Non servono una chiave API OpenAI, Homebrew, un server SQL o dipendenze da
-scaricare separatamente. La configurazione standard usa la directory Codex
-`~/.codex`; un `CODEX_HOME` personalizzato non è ancora supportato dall'intero
-ciclo app/LaunchAgent.
+You do not need an OpenAI API key, Homebrew, a SQL server, or any dependencies
+downloaded separately. The standard configuration uses the Codex directory
+`~/.codex`; a custom `CODEX_HOME` is not yet supported across the entire
+app/LaunchAgent lifecycle.
 
-> **Privacy:** il database locale archivia anche prompt completi, risposte e
-> output dei tool. Installalo soltanto su un Mac e un account utente di cui ti
-> fidi e non sincronizzare il database su servizi cloud non cifrati.
+> **Privacy:** the local database also archives full prompts, responses, and
+> tool outputs. Install it only on a Mac and user account you trust, and do not
+> sync the database to unencrypted cloud services.
 
-## Installazione rapida
+## Quick installation
 
-Apri Terminale e clona il repository:
+Open Terminal and clone the repository:
 
 ```bash
 git clone https://github.com/mea-world/codex-token-monitor.git
 cd codex-token-monitor
 ```
 
-Avvia quindi l'installer:
+Then run the installer:
 
 ```bash
 ./install-local.sh
 ```
 
-Non è necessario eseguire lo script con `sudo`. L'installer compila e firma
-l'app direttamente sul Mac, quindi:
+You do not need to run the script with `sudo`. The installer builds and signs
+the app directly on your Mac, then:
 
-1. installa il widget in `~/Applications/Codex Token Monitor.app`;
-2. installa il collector in
+1. installs the widget at `~/Applications/Codex Token Monitor.app`;
+2. installs the collector at
    `~/Library/Application Support/Codex Token Monitor/collector.py`;
-3. crea un LaunchAgent che aggiorna i dati ogni 30 secondi;
-4. aggiunge gli hook globali `UserPromptSubmit`, `Stop` e `SessionEnd` a
-   `~/.codex/hooks.json`, senza eliminare quelli esistenti;
-5. crea una copia `hooks.json.backup-<data>` se il file degli hook esiste già;
-6. apre automaticamente l'app, visibile come misuratore nella barra menu.
+3. creates a LaunchAgent that refreshes the data every 30 seconds;
+4. adds the global `UserPromptSubmit`, `Stop`, and `SessionEnd` hooks to
+   `~/.codex/hooks.json` without removing existing hooks;
+5. creates a `hooks.json.backup-<date>` copy if the hooks file already exists;
+6. automatically opens the app, which appears as a meter in the menu bar.
 
-Il database viene creato al primo aggiornamento in:
+The database is created during the first refresh at:
 
 ```text
 ~/Library/Application Support/Codex Token Monitor/usage.sqlite3
 ```
 
-La prima indicizzazione può richiedere più tempo delle successive se Codex ha
-già molte task locali. Il database cresce con il numero e la dimensione dei
-transcript conservati.
+The first indexing pass may take longer than subsequent passes if Codex already
+has many local tasks. The database grows with the number and size of the
+preserved transcripts.
 
-### Autorizzare gli hook in Codex
+### Authorizing the hooks in Codex
 
-Gli hook aggiunti dall'installer non vengono eseguiti finché non sono stati
-esaminati e autorizzati. Dopo l'installazione:
+The hooks added by the installer do not run until they have been reviewed and
+authorized. After installation:
 
-1. apri Codex;
-2. segui l'avviso di revisione degli hook oppure, nella Codex CLI, esegui
-   `/hooks`;
-3. controlla che i tre hook eseguano il collector installato in
+1. open Codex;
+2. follow the hook review notification or, in the Codex CLI, run `/hooks`;
+3. verify that all three hooks run the collector installed at
    `~/Library/Application Support/Codex Token Monitor/collector.py`;
-4. autorizza gli hook se la definizione corrisponde.
+4. authorize the hooks if the definition matches.
 
-Codex lega l'autorizzazione alla definizione esatta dell'hook: dopo un
-aggiornamento potrebbe chiedere una nuova revisione. Se non autorizzi gli hook,
-il monitor continua comunque a funzionare tramite la scansione periodica, ma
-gli aggiornamenti possono essere meno immediati.
+Codex binds authorization to the exact hook definition, so it may request a new
+review after an update. If you do not authorize the hooks, the monitor still
+works through periodic scanning, but updates may be less immediate.
 
-Per maggiori dettagli sul controllo e sulla fiducia degli hook consulta la
-[documentazione ufficiale Codex](https://learn.chatgpt.com/docs/hooks.md).
+For more information about reviewing and trusting hooks, see the
+[official Codex documentation](https://learn.chatgpt.com/docs/hooks.md).
 
-### Controllare che l'installazione sia riuscita
+### Verifying the installation
 
-Il widget deve comparire nella barra menu. Dal Terminale puoi inoltre verificare
-app, LaunchAgent e database con:
+The widget should appear in the menu bar. From Terminal, you can also verify the
+app, LaunchAgent, and database with:
 
 ```bash
-test -d "$HOME/Applications/Codex Token Monitor.app" && echo "App installata"
+test -d "$HOME/Applications/Codex Token Monitor.app" && echo "App installed"
 launchctl print "gui/$(id -u)/com.kappu.codex-token-monitor.collector"
 ls -lh "$HOME/Library/Application Support/Codex Token Monitor/usage.sqlite3"
 ```
 
-Aprendo il widget vedrai le ultime cinque task locali. `N/D` indica che il
-transcript non contiene abbastanza dati per assegnare un costo rigoroso;
-`Parziale` indica che soltanto alcune domande della task sono prezzabili.
+When you open the widget, you will see the five most recent local tasks. `N/D`
+means that the transcript does not contain enough data to assign a rigorous
+cost; `Parziale` means that only some of the task's questions can be priced.
 
-## Compilazione e test senza installazione
+## Building and testing without installation
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s Tests -v
 ./build-app.sh
 ```
 
-L'app costruita si trova in `dist/Codex Token Monitor.app`. Avviandola, il
-collector incorporato indicizza automaticamente le chat locali ogni 12 secondi.
+The built app is located at `dist/Codex Token Monitor.app`. When launched, its
+embedded collector automatically indexes local chats every 12 seconds.
 
-## Query utili
+## Useful queries
 
-Ultime cinque chat:
+Five most recent chats:
 
 ```sql
 SELECT title, updated_at_ms, model, tokens_used
@@ -193,7 +199,7 @@ ORDER BY updated_at_ms DESC
 LIMIT 5;
 ```
 
-Prompt di una chat:
+Prompts from a chat:
 
 ```sql
 SELECT prompt_preview, model, reasoning_effort, service_tier,
@@ -204,13 +210,13 @@ WHERE thread_id = ?
 ORDER BY submitted_at_ms DESC;
 ```
 
-Costo token API per domanda:
+API token cost per question:
 
 ```sql
 SELECT p.prompt_preview, pc.model, pc.service_tier, pc.status,
        pc.status_detail, pc.request_count,
        pc.total_cost_picusd,
-       printf('$%.12f', pc.total_cost_picusd / 1000000000000.0) AS costo_usd
+       printf('$%.12f', pc.total_cost_picusd / 1000000000000.0) AS cost_usd
 FROM prompts p
 JOIN prompt_costs pc ON pc.turn_id = p.turn_id
 WHERE p.thread_id = ?
@@ -220,7 +226,7 @@ WHERE p.thread_id = ?
 ORDER BY p.submitted_at_ms DESC;
 ```
 
-Eventi originali di un turno:
+Original events from a turn:
 
 ```sql
 SELECT timestamp_ms, record_type, event_type, role, tool_name, raw_json
@@ -229,28 +235,24 @@ WHERE thread_id = ? AND turn_id = ?
 ORDER BY timestamp_ms, source_line;
 ```
 
-## Perimetro del costo
+## Cost scope
 
-- Il valore mostrato e il costo esatto dei token secondo il listino API OpenAI
-  registrato, non una stima. Non equivale pero al consumo dei crediti ChatGPT o
-  Codex del workspace: questi non sono esposti nei transcript locali.
-- Costi a chiamata di tool come web search, container o storage non sono inclusi,
-  perche il transcript non offre una corrispondenza fatturabile completa. Non
-  vengono stimati.
-- Le tariffe sono quelle della versione indicata in `metadata.pricing_version`;
-  aggiornare il listino crea una nuova versione e permette di ricalcolare senza
-  perdere l'audit precedente.
-- I token di input includono il contesto reinviato a ogni chiamata del modello;
-  un singolo prompt che usa molti tool può quindi consumare molto più della sua
-  sola lunghezza testuale.
-- Una futura versione di Codex potrebbe cambiare schema o formato JSONL; il
-  collector segnala l'errore senza modificare i file Codex.
+- The displayed value is the exact token cost according to the recorded OpenAI
+  API price list, not an estimate. However, it is not equivalent to ChatGPT or
+  Codex workspace credit usage, which is not exposed in local transcripts.
+- Per-call costs for tools such as web search, containers, or storage are not
+  included because the transcript does not provide complete billable matching.
+  They are not estimated.
+- Rates come from the version specified in `metadata.pricing_version`; updating
+  the price list creates a new version and allows recalculation without losing
+  the previous audit trail.
+- Input tokens include the context resent with every model call; a single prompt
+  that uses many tools may therefore consume much more than its text length
+  alone would suggest.
+- A future version of Codex may change the schema or JSONL format; the collector
+  reports the error without modifying Codex files.
 
-## Crediti
+## Credits
 
-Questo progetto è stato pensato con amore da
-[kappu72@gmail.com](mailto:kappu72@gmail.com) e realizzato da Codex.
-
-## Licenza
-
-Codex Token Monitor è distribuito con licenza [MIT](LICENSE).
+This project was lovingly conceived by
+[kappu72@gmail.com](mailto:kappu72@gmail.com) and built by Codex.
