@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Archive all locally available Codex chat data in an extensible SQLite DB.
+"""Archive locally available coding-agent chat data in an extensible SQLite DB.
 
-Codex-owned databases and JSONL files are always opened read-only. The archive
-keeps both normalized metrics and every original JSONL record so future widget
-versions can derive new views without having to re-read old source files.
+Provider-owned databases and JSONL files are always opened read-only. The
+archive keeps both normalized metrics and every original JSONL record so future
+widget versions can derive new views without having to re-read old source files.
 """
 
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import datetime as dt
 from decimal import Decimal
 import hashlib
@@ -19,11 +20,11 @@ import re
 import sqlite3
 import sys
 import time
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 
 APP_SUPPORT_NAME = "Codex Token Monitor"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 PRICING_VERSION = "openai-api-pricing-2026-08-07"
 PRICING_SOURCE_URL = "https://developers.openai.com/api/docs/pricing"
 PRICING_CAPTURED_AT_MS = 1786053600000
@@ -90,6 +91,16 @@ def default_codex_home() -> Path:
     return Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
 
 
+def default_claude_home() -> Path:
+    return Path(
+        os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")
+    ).expanduser()
+
+
+def default_cursor_home() -> Path:
+    return Path(os.environ.get("CURSOR_HOME", Path.home() / ".cursor")).expanduser()
+
+
 def default_output_db() -> Path:
     return (
         Path.home()
@@ -100,13 +111,17 @@ def default_output_db() -> Path:
     )
 
 
-def readonly_connection(path: Path) -> sqlite3.Connection:
+@contextmanager
+def readonly_connection(path: Path) -> Iterator[sqlite3.Connection]:
     uri = f"file:{path.resolve()}?mode=ro"
     connection = sqlite3.connect(uri, uri=True, timeout=2.0)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA query_only = ON")
-    connection.execute("PRAGMA busy_timeout = 2000")
-    return connection
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA query_only = ON")
+        connection.execute("PRAGMA busy_timeout = 2000")
+        yield connection
+    finally:
+        connection.close()
 
 
 def choose_state_db(codex_home: Path, explicit: Path | None) -> Path:
@@ -138,21 +153,32 @@ def choose_state_db(codex_home: Path, explicit: Path | None) -> Path:
     return max(scored)[2]
 
 
-def open_output(path: Path, timeout_seconds: float = 5.0) -> sqlite3.Connection:
+@contextmanager
+def open_output(
+    path: Path,
+    timeout_seconds: float = 5.0,
+) -> Iterator[sqlite3.Connection]:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(path.parent, 0o700)
     connection = sqlite3.connect(path, timeout=timeout_seconds)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA journal_mode = WAL")
-    connection.execute("PRAGMA synchronous = NORMAL")
-    connection.execute("PRAGMA foreign_keys = ON")
-    busy_timeout_ms = max(0, int(timeout_seconds * 1_000))
-    connection.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
-    for sqlite_file in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
-        if sqlite_file.exists():
-            os.chmod(sqlite_file, 0o600)
-    ensure_schema(connection)
-    return connection
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute("PRAGMA synchronous = NORMAL")
+        connection.execute("PRAGMA foreign_keys = ON")
+        busy_timeout_ms = max(0, int(timeout_seconds * 1_000))
+        connection.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
+        for sqlite_file in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+            if sqlite_file.exists():
+                os.chmod(sqlite_file, 0o600)
+        ensure_schema(connection)
+        yield connection
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 def ensure_schema(connection: sqlite3.Connection) -> None:
@@ -165,6 +191,7 @@ def ensure_schema(connection: sqlite3.Connection) -> None:
 
         CREATE TABLE IF NOT EXISTS chats (
             thread_id TEXT PRIMARY KEY,
+            provider TEXT NOT NULL DEFAULT 'codex',
             title TEXT NOT NULL,
             cwd TEXT NOT NULL,
             surface TEXT NOT NULL,
@@ -179,6 +206,7 @@ def ensure_schema(connection: sqlite3.Connection) -> None:
             cache_write_input_tokens INTEGER NOT NULL DEFAULT 0,
             output_tokens INTEGER NOT NULL DEFAULT 0,
             reasoning_output_tokens INTEGER NOT NULL DEFAULT 0,
+            usage_available INTEGER NOT NULL DEFAULT 1,
             archived INTEGER NOT NULL DEFAULT 0,
             last_seen_ms INTEGER NOT NULL
         );
@@ -189,6 +217,8 @@ def ensure_schema(connection: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS prompts (
             turn_id TEXT PRIMARY KEY,
             thread_id TEXT NOT NULL REFERENCES chats(thread_id) ON DELETE CASCADE,
+            usage_available INTEGER NOT NULL DEFAULT 1,
+            timestamp_source TEXT NOT NULL DEFAULT 'provider',
             submitted_at_ms INTEGER NOT NULL,
             updated_at_ms INTEGER NOT NULL,
             prompt_preview TEXT NOT NULL,
@@ -419,6 +449,19 @@ def ensure_schema(connection: sqlite3.Connection) -> None:
     ensure_column(connection, "prompts", "turn_context_json", "TEXT NOT NULL DEFAULT '{}'")
     ensure_column(connection, "prompts", "reasoning_effort", "TEXT NOT NULL DEFAULT ''")
     ensure_column(connection, "prompts", "service_tier", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(connection, "chats", "provider", "TEXT NOT NULL DEFAULT 'codex'")
+    ensure_column(connection, "chats", "usage_available", "INTEGER NOT NULL DEFAULT 1")
+    ensure_column(connection, "prompts", "usage_available", "INTEGER NOT NULL DEFAULT 1")
+    ensure_column(
+        connection,
+        "prompts",
+        "timestamp_source",
+        "TEXT NOT NULL DEFAULT 'provider'",
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS chats_provider_recent_idx "
+        "ON chats(provider, archived, updated_at_ms DESC)"
+    )
     previous = connection.execute(
         "SELECT value FROM metadata WHERE key='schema_version'"
     ).fetchone()
@@ -560,7 +603,8 @@ def refresh_prompt_costs(
         prompt_parameters.extend(sorted(turn_ids))
     prompts = connection.execute(
         f"""
-        SELECT p.*, COALESCE(NULLIF(p.model, ''), c.model) AS effective_model
+        SELECT p.*, c.provider,
+               COALESCE(NULLIF(p.model, ''), c.model) AS effective_model
         FROM prompts p
         JOIN chats c ON c.thread_id = p.thread_id
         {prompt_filter}
@@ -666,10 +710,13 @@ def refresh_prompt_costs(
     """
 
     for turn_id, prompt in prompt_by_turn.items():
+        provider = str(prompt["provider"] or "codex")
         raw_model = str(prompt["effective_model"] or "")
         raw_tier = str(prompt["service_tier"] or "")
-        model = canonical_pricing_model(raw_model)
-        service_tier = canonical_service_tier(raw_tier)
+        model = canonical_pricing_model(raw_model) if provider == "codex" else ""
+        service_tier = (
+            canonical_service_tier(raw_tier) if provider == "codex" else raw_tier
+        )
         requests = requests_by_turn.get(turn_id, [])
         nonzero_requests = [
             request
@@ -695,7 +742,13 @@ def refresh_prompt_costs(
 
         status = "priced"
         detail = "Costo token API calcolato da richieste riconciliate e tariffe versionate."
-        if int(prompt["total_tokens"]) == 0:
+        if not int(prompt["usage_available"]):
+            status = "usage_unavailable"
+            detail = (
+                "Il transcript locale del provider non espone contatori token "
+                "affidabili; il consumo non viene stimato."
+            )
+        elif int(prompt["total_tokens"]) == 0:
             status = "pending"
             detail = "Il turno non ha ancora token finali."
         elif not requests:
@@ -710,6 +763,12 @@ def refresh_prompt_costs(
         elif not valid_components:
             status = "invalid_usage_components"
             detail = "Cache read/write supera i token input della richiesta."
+        elif provider != "codex":
+            status = "provider_pricing_unavailable"
+            detail = (
+                f"Il catalogo rigoroso dei costi {provider} non è ancora disponibile; "
+                "il consumo token resta misurato senza stimare il prezzo."
+            )
         elif not model:
             status = "unpriced_model"
             detail = f"Nessuna tariffa ufficiale registrata per {raw_model or 'modello non rilevato'}."
@@ -824,6 +883,7 @@ def refresh_prompt_costs(
             "formula": "uncached_input*input_rate + cached_input*cached_rate + cache_write*write_rate + output*output_rate",
             "model_raw": raw_model,
             "model_priced": model,
+            "provider": provider,
             "service_tier_raw": raw_tier,
             "service_tier_priced": service_tier,
             "pricing_source_url": PRICING_SOURCE_URL,
@@ -908,6 +968,8 @@ def thread_rows(state_db: Path, limit: int) -> Iterable[dict[str, Any]]:
                 "model": str(metadata.get("model") or ""),
                 "tokens_used": int(metadata.get("tokens_used") or 0),
                 "archived": int(metadata.get("archived") or 0),
+                "provider": "codex",
+                "usage_available": 1,
                 "metadata_json": json_text(metadata),
             }
         )
@@ -980,6 +1042,930 @@ def extract_message_text(payload: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
+def provider_timestamp_ms(value: Any, fallback_ms: int) -> int:
+    if not isinstance(value, str) or not value:
+        return fallback_ms
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return int(parsed.timestamp() * 1000)
+    except (ValueError, TypeError):
+        return fallback_ms
+
+
+def content_text(content: Any, *, include_images: bool = False) -> tuple[str, bool]:
+    if isinstance(content, str):
+        return content, bool(content.strip())
+    if not isinstance(content, list):
+        return "", False
+    text_parts: list[str] = []
+    has_user_content = False
+    for item in content:
+        if isinstance(item, str):
+            text_parts.append(item)
+            has_user_content = has_user_content or bool(item.strip())
+            continue
+        if not isinstance(item, dict):
+            continue
+        item_type = str(item.get("type") or "")
+        if item_type in ("text", "input_text", "output_text"):
+            value = item.get("text")
+            if isinstance(value, str):
+                text_parts.append(value)
+                has_user_content = has_user_content or bool(value.strip())
+        elif include_images and item_type in ("image", "document"):
+            has_user_content = True
+    return "\n".join(text_parts), has_user_content
+
+
+def file_created_at_ms(path: Path) -> int:
+    file_stat = path.stat()
+    birth_seconds = getattr(file_stat, "st_birthtime", file_stat.st_mtime)
+    return int(min(birth_seconds, file_stat.st_mtime) * 1000)
+
+
+def source_state_key(provider: str, path: Path) -> str:
+    digest = hashlib.sha256(str(path.resolve()).encode("utf-8")).hexdigest()
+    return f"source:{provider}:{digest}"
+
+
+def source_is_unchanged(
+    connection: sqlite3.Connection,
+    key: str,
+    file_stat: os.stat_result,
+) -> bool:
+    source = connection.execute(
+        "SELECT rollout_size, rollout_mtime_ns FROM source_state WHERE thread_id = ?",
+        (key,),
+    ).fetchone()
+    return bool(
+        source
+        and int(source["rollout_size"]) == file_stat.st_size
+        and int(source["rollout_mtime_ns"]) == file_stat.st_mtime_ns
+    )
+
+
+def record_source_state(
+    connection: sqlite3.Connection,
+    key: str,
+    file_stat: os.stat_result,
+    now_ms: int,
+) -> None:
+    connection.execute(
+        """
+        INSERT INTO source_state(thread_id, rollout_size, rollout_mtime_ns, parsed_at_ms)
+        VALUES(?, ?, ?, ?)
+        ON CONFLICT(thread_id) DO UPDATE SET
+            rollout_size=excluded.rollout_size,
+            rollout_mtime_ns=excluded.rollout_mtime_ns,
+            parsed_at_ms=excluded.parsed_at_ms
+        """,
+        (key, file_stat.st_size, file_stat.st_mtime_ns, now_ms),
+    )
+
+
+def read_jsonl_records(path: Path) -> tuple[list[dict[str, Any]], int]:
+    records: list[dict[str, Any]] = []
+    parse_errors = 0
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        lines = handle.readlines()
+    for index, line in enumerate(lines):
+        source_line = index + 1
+        raw_json = line.rstrip("\r\n")
+        if not raw_json.strip():
+            continue
+        try:
+            record = json.loads(raw_json)
+            if not isinstance(record, dict):
+                raise TypeError("JSONL record is not an object")
+        except (json.JSONDecodeError, TypeError):
+            # A provider can be writing the final line while the collector runs.
+            # Leave an incomplete tail for the next sync instead of persisting a
+            # permanent parse error for a transient state.
+            if index == len(lines) - 1 and not line.endswith(("\n", "\r")):
+                continue
+            record = {"type": "parse_error"}
+            parse_errors += 1
+        records.append(
+            {
+                "source_line": source_line,
+                "raw_json": raw_json,
+                "record": record,
+            }
+        )
+    return records, parse_errors
+
+
+def stable_external_event_id(
+    thread_id: str,
+    raw_json: str,
+    occurrence: int,
+) -> str:
+    content_hash = hashlib.sha256(raw_json.encode("utf-8")).hexdigest()
+    return hashlib.sha256(
+        f"{thread_id}\n{content_hash}\n{occurrence}".encode("utf-8")
+    ).hexdigest()
+
+
+def claude_request_usages(raw_usage: Any) -> list[dict[str, int]]:
+    if not isinstance(raw_usage, dict):
+        return []
+    iterations = raw_usage.get("iterations")
+    sources = (
+        [item for item in iterations if isinstance(item, dict)]
+        if isinstance(iterations, list) and iterations
+        else [raw_usage]
+    )
+    result: list[dict[str, int]] = []
+    for source in sources:
+        try:
+            uncached = max(0, int(source.get("input_tokens") or 0))
+            cache_read = max(0, int(source.get("cache_read_input_tokens") or 0))
+            cache_write = max(0, int(source.get("cache_creation_input_tokens") or 0))
+            output = max(0, int(source.get("output_tokens") or 0))
+            output_details = source.get("output_tokens_details")
+            reasoning = (
+                max(0, int(output_details.get("thinking_tokens") or 0))
+                if isinstance(output_details, dict)
+                else 0
+            )
+        except (TypeError, ValueError):
+            continue
+        total_input = uncached + cache_read + cache_write
+        result.append(
+            {
+                "input_tokens": total_input,
+                "cached_input_tokens": cache_read,
+                "cache_write_input_tokens": cache_write,
+                "output_tokens": output,
+                "reasoning_output_tokens": min(reasoning, output),
+                "total_tokens": total_input + output,
+            }
+        )
+    return result
+
+
+def is_claude_human_prompt(record: dict[str, Any]) -> bool:
+    if record.get("type") != "user" or record.get("isMeta"):
+        return False
+    if any(
+        record.get(key) is not None
+        for key in ("toolUseResult", "sourceToolAssistantUUID", "sourceToolUseID")
+    ):
+        return False
+    origin = record.get("origin")
+    if isinstance(origin, dict) and origin.get("kind") == "task-notification":
+        return False
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    _, has_user_content = content_text(content, include_images=True)
+    return has_user_content
+
+
+def parse_claude_session(
+    entries: list[dict[str, Any]],
+    session_id: str,
+    path: Path,
+    parse_errors: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    thread_id = f"claude:{session_id}"
+    fallback_ms = int(path.stat().st_mtime * 1000)
+    by_uuid: dict[str, dict[str, Any]] = {}
+    prompt_key_by_uuid: dict[str, str] = {}
+    prompt_candidates: dict[str, list[dict[str, Any]]] = {}
+
+    for entry in entries:
+        record = entry["record"]
+        record_uuid = str(record.get("uuid") or "")
+        if record_uuid:
+            by_uuid[record_uuid] = entry
+        if not is_claude_human_prompt(record):
+            continue
+        prompt_key = str(record.get("promptId") or record_uuid or entry["source_line"])
+        prompt_candidates.setdefault(prompt_key, []).append(entry)
+        if record_uuid:
+            prompt_key_by_uuid[record_uuid] = prompt_key
+
+    canonical_prompts: dict[str, dict[str, Any]] = {}
+    for prompt_key, candidates in prompt_candidates.items():
+        def prompt_score(entry: dict[str, Any]) -> tuple[int, int, int]:
+            record = entry["record"]
+            origin = record.get("origin")
+            human_origin = int(
+                isinstance(origin, dict) and origin.get("kind") == "human"
+            )
+            sdk_prompt = int(record.get("promptSource") == "sdk")
+            return (-human_origin, -sdk_prompt, int(entry["source_line"]))
+
+        canonical_prompts[prompt_key] = min(candidates, key=prompt_score)
+
+    ancestry_cache: dict[str, str] = {}
+
+    def prompt_key_for(entry: dict[str, Any]) -> str:
+        record = entry["record"]
+        record_uuid = str(record.get("uuid") or "")
+        if record_uuid in prompt_key_by_uuid:
+            return prompt_key_by_uuid[record_uuid]
+        if record_uuid in ancestry_cache:
+            return ancestry_cache[record_uuid]
+        current_uuid = str(record.get("parentUuid") or "")
+        visited: list[str] = []
+        result = ""
+        while current_uuid and current_uuid not in visited:
+            if current_uuid in prompt_key_by_uuid:
+                result = prompt_key_by_uuid[current_uuid]
+                break
+            if current_uuid in ancestry_cache:
+                result = ancestry_cache[current_uuid]
+                break
+            visited.append(current_uuid)
+            parent_entry = by_uuid.get(current_uuid)
+            if not parent_entry:
+                break
+            current_uuid = str(parent_entry["record"].get("parentUuid") or "")
+        for visited_uuid in visited:
+            ancestry_cache[visited_uuid] = result
+        if record_uuid:
+            ancestry_cache[record_uuid] = result
+        return result
+
+    prompts_by_key: dict[str, dict[str, Any]] = {}
+    for prompt_key, entry in canonical_prompts.items():
+        record = entry["record"]
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        prompt_text, _ = content_text(content, include_images=True)
+        when = provider_timestamp_ms(
+            record.get("timestamp"), fallback_ms + int(entry["source_line"])
+        )
+        prompts_by_key[prompt_key] = {
+            "turn_id": f"{thread_id}:{prompt_key}",
+            "thread_id": thread_id,
+            "usage_available": 1,
+            "timestamp_source": "provider",
+            "submitted_at_ms": when,
+            "updated_at_ms": when,
+            "prompt_preview": clean_preview(prompt_text),
+            "prompt_sha256": (
+                hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
+                if prompt_text
+                else ""
+            ),
+            "prompt_characters": len(prompt_text),
+            "prompt_full": prompt_text,
+            "turn_context_json": json_text(
+                {
+                    "provider": "claude",
+                    "prompt_id": prompt_key,
+                    "permission_mode": record.get("permissionMode"),
+                    "entrypoint": record.get("entrypoint"),
+                }
+            ),
+            "model": "",
+            "reasoning_effort": "",
+            "service_tier": "",
+            **empty_usage(),
+            "context_window": 0,
+        }
+
+    occurrences: dict[str, int] = {}
+    events: list[dict[str, Any]] = []
+    messages: list[dict[str, Any]] = []
+    tools: list[dict[str, Any]] = []
+    event_by_line: dict[int, dict[str, Any]] = {}
+    chat_model = ""
+    chat_cwd = ""
+    surface = "claude-code"
+    custom_title = ""
+    timestamps: list[int] = []
+
+    for entry in entries:
+        source_line = int(entry["source_line"])
+        raw_json = str(entry["raw_json"])
+        record = entry["record"]
+        raw_hash = hashlib.sha256(raw_json.encode("utf-8")).hexdigest()
+        occurrence = occurrences.get(raw_hash, 0)
+        occurrences[raw_hash] = occurrence + 1
+        event_id = stable_external_event_id(thread_id, raw_json, occurrence)
+        kind = str(record.get("type") or "")
+        when = provider_timestamp_ms(record.get("timestamp"), fallback_ms + source_line)
+        timestamps.append(when)
+        prompt_key = prompt_key_for(entry)
+        turn_id = f"{thread_id}:{prompt_key}" if prompt_key else ""
+        message = record.get("message")
+        message_value = message if isinstance(message, dict) else {}
+        role = str(message_value.get("role") or "")
+        if not role and kind in ("user", "assistant"):
+            role = kind
+        content = message_value.get("content")
+        text_value, _ = content_text(content)
+
+        tool_name = ""
+        call_id = ""
+        tool_status = ""
+        if isinstance(content, list):
+            for item in content:
+                if not isinstance(item, dict):
+                    continue
+                item_type = str(item.get("type") or "")
+                if item_type == "tool_use":
+                    tool_name = str(item.get("name") or "")
+                    call_id = str(item.get("id") or "")
+                    break
+                if item_type == "tool_result":
+                    call_id = str(item.get("tool_use_id") or "")
+                    tool_status = "error" if item.get("is_error") else "completed"
+                    break
+
+        event = {
+            "event_id": event_id,
+            "thread_id": thread_id,
+            "source_line": source_line,
+            "timestamp_ms": when,
+            "record_type": kind,
+            "event_type": kind,
+            "role": role,
+            "tool_name": tool_name,
+            "turn_id": turn_id,
+            "raw_json": raw_json,
+            "raw_bytes": len((raw_json + "\n").encode("utf-8")),
+        }
+        events.append(event)
+        event_by_line[source_line] = event
+        if role:
+            messages.append(
+                {
+                    "event_id": event_id,
+                    "thread_id": thread_id,
+                    "turn_id": turn_id,
+                    "timestamp_ms": when,
+                    "role": role,
+                    "message_kind": kind,
+                    "phase": "",
+                    "text_preview": clean_preview(text_value, 500),
+                    "text_characters": len(text_value),
+                }
+            )
+        if tool_name or call_id:
+            tools.append(
+                {
+                    "event_id": event_id,
+                    "thread_id": thread_id,
+                    "turn_id": turn_id,
+                    "timestamp_ms": when,
+                    "record_type": kind,
+                    "tool_name": tool_name,
+                    "call_id": call_id,
+                    "status": tool_status,
+                }
+            )
+
+        model = str(message_value.get("model") or "")
+        if model:
+            chat_model = model
+        if record.get("cwd"):
+            chat_cwd = str(record.get("cwd"))
+        if record.get("entrypoint"):
+            surface = str(record.get("entrypoint"))
+        if kind == "custom-title":
+            title_value = (
+                record.get("customTitle")
+                or record.get("title")
+                or record.get("content")
+            )
+            if isinstance(title_value, str) and title_value.strip():
+                custom_title = title_value.strip()
+
+    # Claude emits one assistant row per content block and repeats usage. Keep
+    # the final row for each provider message ID, which is the reconciled usage.
+    assistant_by_message_id: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        record = entry["record"]
+        if record.get("type") != "assistant":
+            continue
+        message = record.get("message")
+        message_value = message if isinstance(message, dict) else {}
+        message_id = str(message_value.get("id") or record.get("uuid") or "")
+        if not message_id:
+            continue
+        assistant_by_message_id[message_id] = entry
+
+    requests: list[dict[str, Any]] = []
+    for message_id, entry in assistant_by_message_id.items():
+        record = entry["record"]
+        message = record.get("message")
+        message_value = message if isinstance(message, dict) else {}
+        raw_usage = message_value.get("usage")
+        usages = claude_request_usages(raw_usage)
+        if not usages:
+            continue
+        usage_value = raw_usage if isinstance(raw_usage, dict) else {}
+        iterations = usage_value.get("iterations")
+        iteration_values = (
+            [item for item in iterations if isinstance(item, dict)]
+            if isinstance(iterations, list) and iterations
+            else [usage_value]
+        )
+        prompt_key = prompt_key_for(entry)
+        source_line = int(entry["source_line"])
+        when = provider_timestamp_ms(record.get("timestamp"), fallback_ms + source_line)
+        for index, usage in enumerate(usages):
+            iteration = iteration_values[index] if index < len(iteration_values) else {}
+            fallback_message = iteration.get("fallback_message")
+            fallback_value = (
+                fallback_message if isinstance(fallback_message, dict) else {}
+            )
+            request_model = str(
+                iteration.get("model")
+                or fallback_value.get("model")
+                or message_value.get("model")
+                or ""
+            )
+            requests.append(
+                {
+                    "message_id": message_id,
+                    "iteration_index": index,
+                    "entry": entry,
+                    "prompt_key": prompt_key,
+                    "timestamp_ms": when,
+                    "model": request_model,
+                    "service_tier": str(
+                        iteration.get("service_tier")
+                        or usage_value.get("service_tier")
+                        or ""
+                    ),
+                    "usage": usage,
+                }
+            )
+
+    requests.sort(
+        key=lambda request: (
+            int(request["timestamp_ms"]),
+            int(request["entry"]["source_line"]),
+            int(request["iteration_index"]),
+        )
+    )
+    cumulative = empty_usage()
+    checkpoints: list[dict[str, Any]] = []
+    for request in requests:
+        usage = request["usage"]
+        for field in TOKEN_FIELDS:
+            cumulative[field] += int(usage[field])
+        prompt_key = str(request["prompt_key"] or "")
+        turn_id = f"{thread_id}:{prompt_key}" if prompt_key else ""
+        prompt = prompts_by_key.get(prompt_key)
+        if prompt:
+            for field in TOKEN_FIELDS:
+                prompt[field] += int(usage[field])
+            prompt["updated_at_ms"] = max(
+                int(prompt["updated_at_ms"]), int(request["timestamp_ms"])
+            )
+            if request["model"]:
+                prompt["model"] = str(request["model"])
+            if request["service_tier"]:
+                prompt["service_tier"] = str(request["service_tier"])
+
+        entry = request["entry"]
+        raw_event = event_by_line[int(entry["source_line"])]
+        usage_count = len(
+            claude_request_usages(
+                (entry["record"].get("message") or {}).get("usage")
+                if isinstance(entry["record"].get("message"), dict)
+                else None
+            )
+        )
+        if usage_count > 1:
+            # token_checkpoints are ordered by source line and event ID during
+            # cost reconciliation. Keep the iteration suffix lexical so a
+            # fallback request can never sort before the request it follows.
+            iteration_event_id = (
+                f"{raw_event['event_id']}:usage:"
+                f"{int(request['iteration_index']):06d}"
+            )
+            iteration_raw = json_text(
+                {
+                    "message_id": request["message_id"],
+                    "iteration_index": request["iteration_index"],
+                    "usage": usage,
+                }
+            )
+            events.append(
+                {
+                    **raw_event,
+                    "event_id": iteration_event_id,
+                    "record_type": "usage_iteration",
+                    "event_type": "token_usage",
+                    "raw_json": iteration_raw,
+                    "raw_bytes": len(iteration_raw.encode("utf-8")),
+                    "turn_id": turn_id,
+                }
+            )
+            checkpoint_event_id = iteration_event_id
+        else:
+            checkpoint_event_id = str(raw_event["event_id"])
+        checkpoints.append(
+            {
+                "event_id": checkpoint_event_id,
+                "thread_id": thread_id,
+                "turn_id": turn_id,
+                "timestamp_ms": int(request["timestamp_ms"]),
+                **cumulative,
+                "last_input_tokens": int(usage["input_tokens"]),
+                "last_cached_input_tokens": int(usage["cached_input_tokens"]),
+                "last_cache_write_input_tokens": int(
+                    usage["cache_write_input_tokens"]
+                ),
+                "last_output_tokens": int(usage["output_tokens"]),
+                "last_reasoning_output_tokens": int(
+                    usage["reasoning_output_tokens"]
+                ),
+                "last_total_tokens": int(usage["total_tokens"]),
+                "context_window": 0,
+                "rate_limits_json": "{}",
+            }
+        )
+
+    prompts = sorted(
+        prompts_by_key.values(),
+        key=lambda prompt: (int(prompt["submitted_at_ms"]), str(prompt["turn_id"])),
+    )
+    first_prompt = prompts[0]["prompt_preview"] if prompts else ""
+    title = custom_title or clean_preview(str(first_prompt), 80)
+    created_at_ms = min(timestamps) if timestamps else file_created_at_ms(path)
+    updated_at_ms = max(timestamps) if timestamps else int(path.stat().st_mtime * 1000)
+    source_kind = (
+        "user"
+        if session_id == path.stem
+        and not any(bool(entry["record"].get("isSidechain")) for entry in entries)
+        else "subagent"
+    )
+    row = {
+        "id": thread_id,
+        "provider": "claude",
+        "title": title,
+        "cwd": chat_cwd,
+        "surface": surface,
+        "source_kind": source_kind,
+        "model": chat_model,
+        "rollout_path": str(path),
+        "created_at_ms": created_at_ms,
+        "updated_at_ms": updated_at_ms,
+        "tokens_used": int(cumulative["total_tokens"]),
+        "usage_available": 1,
+        "archived": 0,
+        "metadata_json": json_text(
+            {
+                "provider": "claude",
+                "session_id": session_id,
+                "source_kind": source_kind,
+                "surface": surface,
+                "rollout_path": str(path),
+            }
+        ),
+    }
+    archive = {
+        "prompts": prompts,
+        "cumulative": cumulative,
+        "events": events,
+        "messages": messages,
+        "tools": tools,
+        "checkpoints": checkpoints,
+        "parse_errors": parse_errors,
+    }
+    return row, archive
+
+
+def parse_claude_file(
+    path: Path,
+    explicit_session_ids: set[str],
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    records, parse_errors = read_jsonl_records(path)
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    is_subagent_file = "subagents" in path.parts
+    parent_session_id = path.parent.parent.name if is_subagent_file else ""
+    for entry in records:
+        record = entry["record"]
+        if is_subagent_file:
+            session_id = f"{parent_session_id}:subagent:{path.stem}"
+        elif record.get("isSidechain"):
+            base_session_id = str(record.get("sessionId") or path.stem)
+            agent_id = str(record.get("agentId") or "unknown")
+            agent_file_stem = agent_id if agent_id.startswith("agent-") else f"agent-{agent_id}"
+            session_id = f"{base_session_id}:subagent:{agent_file_stem}"
+            if session_id in explicit_session_ids:
+                # Claude mirrors sidechain rows into some main transcripts. A
+                # dedicated subagent JSONL is the canonical, non-duplicated copy.
+                continue
+        else:
+            session_id = str(record.get("sessionId") or path.stem)
+        grouped.setdefault(session_id, []).append(entry)
+    result: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for session_id, entries in grouped.items():
+        result.append(
+            parse_claude_session(
+                entries,
+                session_id,
+                path,
+                parse_errors
+                if session_id == path.stem or is_subagent_file
+                else 0,
+            )
+        )
+    return result
+
+
+def cursor_model(record: dict[str, Any]) -> str:
+    message = record.get("message")
+    message_value = message if isinstance(message, dict) else {}
+    direct = record.get("model") or message_value.get("model")
+    if isinstance(direct, str) and direct:
+        return direct
+    content = message_value.get("content")
+    if not isinstance(content, list):
+        return ""
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        provider_options = item.get("providerOptions")
+        if not isinstance(provider_options, dict):
+            continue
+        cursor_options = provider_options.get("cursor")
+        if isinstance(cursor_options, dict) and cursor_options.get("modelName"):
+            return str(cursor_options["modelName"])
+    return ""
+
+
+def cursor_query_bodies(transcript_text: str) -> list[str]:
+    stack: list[dict[str, Any]] = []
+    captures: list[tuple[int, str]] = []
+    for match in re.finditer(
+        r"<(/?)user_query\b[^>]*>",
+        transcript_text,
+        flags=re.IGNORECASE,
+    ):
+        if not match.group(1):
+            if stack:
+                stack[-1]["has_child"] = True
+            stack.append({"content_start": match.end(), "has_child": False})
+            continue
+        if not stack:
+            continue
+        query = stack.pop()
+        if query["has_child"]:
+            continue
+        body = transcript_text[int(query["content_start"]):match.start()].strip()
+        if body:
+            captures.append((int(query["content_start"]), body))
+    return [body for _, body in sorted(captures)]
+
+
+def cursor_prompt_text(
+    content: Any,
+    *,
+    require_envelope: bool = False,
+) -> tuple[str, bool]:
+    transcript_text, has_text = content_text(content)
+    if not has_text:
+        return "", False
+    queries = cursor_query_bodies(transcript_text)
+    if queries:
+        return "\n\n".join(queries), True
+    if require_envelope:
+        return "", False
+
+    # Cursor also serializes internal context as role=user records. Keep those
+    # records in the raw archive, but do not present them as human prompts.
+    remainder = transcript_text.strip()
+    for tag in (
+        "timestamp",
+        "mcp_server_catalog",
+        "system_reminder",
+        "available_skills",
+        "cursor_rules",
+        "hooks_context",
+        "git_status",
+        "mcp_meta_tools",
+        "agent_transcripts",
+    ):
+        remainder = re.sub(
+            rf"<{tag}\b[^>]*>.*?</{tag}>",
+            "",
+            remainder,
+            flags=re.IGNORECASE | re.DOTALL,
+        ).strip()
+    if not remainder:
+        return "", False
+    return remainder, True
+
+
+def parse_cursor_file(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    records, parse_errors = read_jsonl_records(path)
+    thread_id = f"cursor:{path.stem}"
+    file_stat = path.stat()
+    created_at_ms = file_created_at_ms(path)
+    updated_at_ms = int(file_stat.st_mtime * 1000)
+    project_slug = ""
+    try:
+        transcript_index = path.parts.index("agent-transcripts")
+        project_slug = path.parts[transcript_index - 1]
+    except (ValueError, IndexError):
+        pass
+    source_kind = "subagent" if "subagents" in path.parts else "user"
+    occurrences: dict[str, int] = {}
+    events: list[dict[str, Any]] = []
+    messages: list[dict[str, Any]] = []
+    tools: list[dict[str, Any]] = []
+    prompts: list[dict[str, Any]] = []
+    active_turn_id = ""
+    model = ""
+    uses_query_envelopes = any(
+        record.get("role") == "user"
+        and "<user_query" in content_text(
+            (record.get("message") or {}).get("content")
+            if isinstance(record.get("message"), dict)
+            else None
+        )[0].lower()
+        for record in (entry["record"] for entry in records)
+    )
+
+    for entry in records:
+        source_line = int(entry["source_line"])
+        raw_json = str(entry["raw_json"])
+        record = entry["record"]
+        raw_hash = hashlib.sha256(raw_json.encode("utf-8")).hexdigest()
+        occurrence = occurrences.get(raw_hash, 0)
+        occurrences[raw_hash] = occurrence + 1
+        event_id = stable_external_event_id(thread_id, raw_json, occurrence)
+        role = str(record.get("role") or "")
+        message = record.get("message")
+        message_value = message if isinstance(message, dict) else {}
+        content_value = message_value.get("content")
+        text_value, _ = content_text(content_value)
+        prompt_text, has_prompt = cursor_prompt_text(
+            content_value,
+            require_envelope=uses_query_envelopes,
+        )
+        when = created_at_ms + source_line
+        if role == "user" and has_prompt:
+            prompt_key = hashlib.sha256(
+                f"{source_line}\n{raw_json}".encode("utf-8")
+            ).hexdigest()[:24]
+            active_turn_id = f"{thread_id}:{prompt_key}"
+            prompts.append(
+                {
+                    "turn_id": active_turn_id,
+                    "thread_id": thread_id,
+                    "usage_available": 0,
+                    "timestamp_source": "file_order",
+                    "submitted_at_ms": when,
+                    "updated_at_ms": when,
+                    "prompt_preview": clean_preview(prompt_text),
+                    "prompt_sha256": hashlib.sha256(
+                        prompt_text.encode("utf-8")
+                    ).hexdigest(),
+                    "prompt_characters": len(prompt_text),
+                    "prompt_full": prompt_text,
+                    "turn_context_json": json_text(
+                        {"provider": "cursor", "source_line": source_line}
+                    ),
+                    "model": "",
+                    "reasoning_effort": "",
+                    "service_tier": "",
+                    **empty_usage(),
+                    "context_window": 0,
+                }
+            )
+
+        detected_model = cursor_model(record)
+        if detected_model:
+            model = detected_model
+            if prompts:
+                prompts[-1]["model"] = detected_model
+
+        tool_items: list[dict[str, Any]] = []
+        content = message_value.get("content")
+        if isinstance(content, list):
+            for content_index, item in enumerate(content):
+                if not isinstance(item, dict):
+                    continue
+                item_type = str(item.get("type") or "")
+                if "tool" not in item_type:
+                    continue
+                tool_items.append(
+                    {
+                        "content_index": content_index,
+                        "item_type": item_type,
+                        "tool_name": str(item.get("name") or ""),
+                        "call_id": str(
+                            item.get("id") or item.get("toolCallId") or ""
+                        ),
+                        "status": str(item.get("status") or ""),
+                    }
+                )
+        tool_name = str(tool_items[0]["tool_name"]) if tool_items else ""
+        record_type = str(record.get("type") or "message")
+        source_event = {
+            "event_id": event_id,
+            "thread_id": thread_id,
+            "source_line": source_line,
+            "timestamp_ms": when,
+            "record_type": record_type,
+            "event_type": role or record_type,
+            "role": role,
+            "tool_name": tool_name,
+            "turn_id": active_turn_id,
+            "raw_json": raw_json,
+            "raw_bytes": len((raw_json + "\n").encode("utf-8")),
+        }
+        events.append(source_event)
+        if role:
+            messages.append(
+                {
+                    "event_id": event_id,
+                    "thread_id": thread_id,
+                    "turn_id": active_turn_id,
+                    "timestamp_ms": when,
+                    "role": role,
+                    "message_kind": role,
+                    "phase": "",
+                    "text_preview": clean_preview(text_value, 500),
+                    "text_characters": len(text_value),
+                }
+            )
+        for tool_item in tool_items:
+            tool_event_id = (
+                f"{event_id}:tool:{int(tool_item['content_index']):06d}"
+            )
+            tool_raw = json_text(
+                {
+                    "provider": "cursor",
+                    "source_event_id": event_id,
+                    "content_index": int(tool_item["content_index"]),
+                    "item_type": str(tool_item["item_type"]),
+                }
+            )
+            events.append(
+                {
+                    **source_event,
+                    "event_id": tool_event_id,
+                    "record_type": "tool_content_item",
+                    "event_type": str(tool_item["item_type"]),
+                    "tool_name": str(tool_item["tool_name"]),
+                    "raw_json": tool_raw,
+                    "raw_bytes": len(tool_raw.encode("utf-8")),
+                }
+            )
+            tools.append(
+                {
+                    "event_id": tool_event_id,
+                    "thread_id": thread_id,
+                    "turn_id": active_turn_id,
+                    "timestamp_ms": when,
+                    "record_type": str(tool_item["item_type"]),
+                    "tool_name": str(tool_item["tool_name"]),
+                    "call_id": str(tool_item["call_id"]),
+                    "status": str(tool_item["status"]),
+                }
+            )
+
+    title = prompts[0]["prompt_preview"] if prompts else ""
+    row = {
+        "id": thread_id,
+        "provider": "cursor",
+        "title": clean_preview(str(title), 80),
+        "cwd": "" if project_slug == "empty-window" else project_slug,
+        "surface": "cursor-agent",
+        "source_kind": source_kind,
+        "model": model,
+        "rollout_path": str(path),
+        "created_at_ms": created_at_ms,
+        "updated_at_ms": updated_at_ms,
+        "tokens_used": 0,
+        "usage_available": 0,
+        "archived": 0,
+        "metadata_json": json_text(
+            {
+                "provider": "cursor",
+                "session_id": path.stem,
+                "project_slug": project_slug,
+                "source_kind": source_kind,
+                "rollout_path": str(path),
+                "timestamp_note": "message_order_derived_from_file",
+                "usage_note": "local_transcript_has_no_token_counters",
+            }
+        ),
+    }
+    archive = {
+        "prompts": prompts,
+        "cumulative": empty_usage(),
+        "events": events,
+        "messages": messages,
+        "tools": tools,
+        "checkpoints": [],
+        "parse_errors": parse_errors,
+    }
+    return row, archive
+
+
 def parse_rollout(path: Path, thread_id: str) -> dict[str, Any]:
     prompts: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
@@ -1007,6 +1993,8 @@ def parse_rollout(path: Path, thread_id: str) -> dict[str, Any]:
             {
                 "turn_id": current["turn_id"],
                 "thread_id": thread_id,
+                "usage_available": 1,
+                "timestamp_source": "provider",
                 "submitted_at_ms": current["submitted_at_ms"],
                 "updated_at_ms": current.get("updated_at_ms", current["submitted_at_ms"]),
                 "prompt_preview": clean_preview(prompt),
@@ -1228,14 +2216,23 @@ def parse_rollout(path: Path, thread_id: str) -> dict[str, Any]:
 
 
 def upsert_chat(connection: sqlite3.Connection, row: dict[str, Any], now_ms: int, state_db: Path) -> None:
-    title = str(row["title"] or "").strip() or "Untitled Codex task"
+    provider = str(row.get("provider") or "codex")
+    fallback_titles = {
+        "claude": "Chat Claude Code senza titolo",
+        "cursor": "Chat Cursor senza titolo",
+    }
+    title = str(row["title"] or "").strip() or fallback_titles.get(
+        provider, "Task Codex senza titolo"
+    )
     connection.execute(
         """
         INSERT INTO chats(
-            thread_id, title, cwd, surface, source_kind, model, rollout_path,
-            created_at_ms, updated_at_ms, tokens_used, archived, last_seen_ms
-        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            thread_id, provider, title, cwd, surface, source_kind, model, rollout_path,
+            created_at_ms, updated_at_ms, tokens_used, usage_available,
+            archived, last_seen_ms
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(thread_id) DO UPDATE SET
+            provider=excluded.provider,
             title=excluded.title,
             cwd=excluded.cwd,
             surface=excluded.surface,
@@ -1245,11 +2242,13 @@ def upsert_chat(connection: sqlite3.Connection, row: dict[str, Any], now_ms: int
             created_at_ms=excluded.created_at_ms,
             updated_at_ms=excluded.updated_at_ms,
             tokens_used=excluded.tokens_used,
+            usage_available=excluded.usage_available,
             archived=excluded.archived,
             last_seen_ms=excluded.last_seen_ms
         """,
         (
             str(row["id"]),
+            provider,
             title,
             str(row["cwd"] or ""),
             str(row["surface"] or ""),
@@ -1259,6 +2258,7 @@ def upsert_chat(connection: sqlite3.Connection, row: dict[str, Any], now_ms: int
             int(row["created_at_ms"] or 0),
             int(row["updated_at_ms"] or 0),
             int(row["tokens_used"] or 0),
+            int(row.get("usage_available", 1)),
             int(row["archived"] or 0),
             now_ms,
         ),
@@ -1294,13 +2294,15 @@ def upsert_chat(connection: sqlite3.Connection, row: dict[str, Any], now_ms: int
 def upsert_prompts(connection: sqlite3.Connection, prompts: list[dict[str, Any]]) -> None:
     statement = """
         INSERT INTO prompts(
-            turn_id, thread_id, submitted_at_ms, updated_at_ms,
+            turn_id, thread_id, usage_available, timestamp_source,
+            submitted_at_ms, updated_at_ms,
             prompt_preview, prompt_sha256, prompt_characters, prompt_full,
             turn_context_json, model, reasoning_effort, service_tier,
             input_tokens, cached_input_tokens, cache_write_input_tokens,
             output_tokens, reasoning_output_tokens, total_tokens, context_window
         ) VALUES(
-            :turn_id, :thread_id, :submitted_at_ms, :updated_at_ms,
+            :turn_id, :thread_id, :usage_available, :timestamp_source,
+            :submitted_at_ms, :updated_at_ms,
             :prompt_preview, :prompt_sha256, :prompt_characters, :prompt_full,
             :turn_context_json, :model, :reasoning_effort, :service_tier,
             :input_tokens, :cached_input_tokens, :cache_write_input_tokens,
@@ -1308,6 +2310,8 @@ def upsert_prompts(connection: sqlite3.Connection, prompts: list[dict[str, Any]]
         )
         ON CONFLICT(turn_id) DO UPDATE SET
             thread_id=excluded.thread_id,
+            usage_available=excluded.usage_available,
+            timestamp_source=excluded.timestamp_source,
             submitted_at_ms=excluded.submitted_at_ms,
             updated_at_ms=excluded.updated_at_ms,
             prompt_preview=CASE
@@ -1504,6 +2508,308 @@ def upsert_rollout_archive(
     )
 
 
+def claude_transcript_paths(claude_home: Path, limit: int) -> list[Path]:
+    projects = claude_home.expanduser() / "projects"
+    if not projects.is_dir():
+        return []
+    candidates = set(projects.glob("*/*.jsonl"))
+    candidates.update(projects.glob("*/*/subagents/*.jsonl"))
+    files: list[tuple[int, Path]] = []
+    for path in candidates:
+        try:
+            if path.is_file():
+                files.append((path.stat().st_mtime_ns, path))
+        except OSError:
+            continue
+    return [
+        path
+        for _, path in sorted(files, key=lambda item: item[0], reverse=True)[:limit]
+    ]
+
+
+def cursor_transcript_paths(cursor_home: Path, limit: int) -> list[Path]:
+    projects = cursor_home.expanduser() / "projects"
+    if not projects.is_dir():
+        return []
+    candidates = set(projects.glob("*/agent-transcripts/*/*.jsonl"))
+    candidates.update(projects.glob("*/agent-transcripts/*/subagents/*.jsonl"))
+    # A conversation can move from empty-window to a concrete project. Prefer
+    # one source per provider session ID so the same transcript is not imported
+    # twice under a shared logical chat. Main chats outrank colliding subagents;
+    # within that class the newest/largest copy wins, with a concrete project
+    # used only as a final tie-breaker.
+    by_session: dict[str, tuple[tuple[int, int, int, int], Path]] = {}
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            path_stat = path.stat()
+        except OSError:
+            continue
+        score = (
+            int("subagents" not in path.parts),
+            path_stat.st_mtime_ns,
+            path_stat.st_size,
+            int("empty-window" not in path.parts),
+        )
+        existing = by_session.get(path.stem)
+        if existing and score <= existing[0]:
+            continue
+        by_session[path.stem] = (score, path)
+    ranked = sorted(
+        by_session.values(),
+        key=lambda item: item[0][1],
+        reverse=True,
+    )
+    return [path for _, path in ranked[:limit]]
+
+
+def update_chat_usage(
+    connection: sqlite3.Connection,
+    thread_id: str,
+    cumulative: dict[str, int],
+    usage_available: int,
+) -> None:
+    connection.execute(
+        """
+        UPDATE chats SET
+            tokens_used=?, input_tokens=?, cached_input_tokens=?,
+            cache_write_input_tokens=?, output_tokens=?,
+            reasoning_output_tokens=?, usage_available=?
+        WHERE thread_id=?
+        """,
+        (
+            int(cumulative["total_tokens"]),
+            int(cumulative["input_tokens"]),
+            int(cumulative["cached_input_tokens"]),
+            int(cumulative["cache_write_input_tokens"]),
+            int(cumulative["output_tokens"]),
+            int(cumulative["reasoning_output_tokens"]),
+            int(usage_available),
+            thread_id,
+        ),
+    )
+
+
+def import_external_archive(
+    connection: sqlite3.Connection,
+    row: dict[str, Any],
+    archive: dict[str, Any],
+    path: Path,
+    file_stat: os.stat_result,
+    now_ms: int,
+    stats: dict[str, int],
+    dirty_turn_ids: set[str],
+) -> None:
+    upsert_chat(connection, row, now_ms, path)
+    thread_id = str(row["id"])
+    # External transcript files are reparsed in full whenever their size or
+    # mtime changes. Replace only their normalized projections atomically so
+    # superseded provider rows cannot remain current, while raw provider events
+    # keep their original first_seen history in the append-only archive.
+    connection.execute("DELETE FROM prompts WHERE thread_id=?", (thread_id,))
+    connection.execute("DELETE FROM message_events WHERE thread_id=?", (thread_id,))
+    connection.execute("DELETE FROM tool_events WHERE thread_id=?", (thread_id,))
+    connection.execute("DELETE FROM token_checkpoints WHERE thread_id=?", (thread_id,))
+    connection.execute(
+        "DELETE FROM rollout_events WHERE thread_id=? "
+        "AND record_type IN ('usage_iteration', 'tool_content_item')",
+        (thread_id,),
+    )
+    prompts = archive["prompts"]
+    upsert_prompts(connection, prompts)
+    upsert_rollout_archive(connection, archive, now_ms)
+    update_chat_usage(
+        connection,
+        thread_id,
+        archive["cumulative"],
+        int(row.get("usage_available", 1)),
+    )
+    dirty_turn_ids.update(str(prompt["turn_id"]) for prompt in prompts)
+    connection.execute(
+        """
+        INSERT INTO rollout_imports(
+            thread_id, rollout_path, rollout_size, rollout_mtime_ns,
+            event_count, parse_error_count, imported_at_ms
+        ) VALUES(?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            str(row["id"]),
+            str(path),
+            file_stat.st_size,
+            file_stat.st_mtime_ns,
+            len(archive["events"]),
+            int(archive["parse_errors"]),
+            now_ms,
+        ),
+    )
+    stats["chats"] += 1
+    stats["prompts"] += len(prompts)
+    stats["events"] += len(archive["events"])
+    stats["messages"] += len(archive["messages"])
+    stats["tool_events"] += len(archive["tools"])
+    stats["token_checkpoints"] += len(archive["checkpoints"])
+    stats["parse_errors"] += int(archive["parse_errors"])
+    provider_key = f"{row['provider']}_chats"
+    stats[provider_key] = stats.get(provider_key, 0) + 1
+    if not int(row.get("usage_available", 1)):
+        stats["usage_unavailable_chats"] += 1
+
+
+def sync_external(
+    connection: sqlite3.Connection,
+    claude_home: Path,
+    cursor_home: Path,
+    limit: int,
+) -> dict[str, int]:
+    now_ms = int(time.time() * 1000)
+    pricing_changed = install_pricing_catalog(connection)
+    missing_current_costs = connection.execute(
+        """
+        SELECT EXISTS(
+            SELECT 1 FROM prompts p
+            WHERE NOT EXISTS(
+                SELECT 1 FROM prompt_costs pc
+                WHERE pc.turn_id=p.turn_id AND pc.pricing_version=?
+            )
+        )
+        """,
+        (PRICING_VERSION,),
+    ).fetchone()[0]
+    refresh_all_costs = pricing_changed or bool(missing_current_costs)
+    dirty_turn_ids: set[str] = set()
+    stats = {
+        "chats": 0,
+        "claude_chats": 0,
+        "cursor_chats": 0,
+        "usage_unavailable_chats": 0,
+        "rollouts_parsed": 0,
+        "prompts": 0,
+        "events": 0,
+        "messages": 0,
+        "tool_events": 0,
+        "token_checkpoints": 0,
+        "parse_errors": 0,
+        "source_errors": 0,
+        "spawn_edges": 0,
+        "dynamic_tools": 0,
+        "costs_priced": 0,
+        "costs_unpriced": 0,
+    }
+
+    savepoint_sequence = 0
+
+    def process_path(
+        provider: str,
+        path: Path,
+        parse_sessions: Any,
+    ) -> None:
+        nonlocal savepoint_sequence
+        savepoint_sequence += 1
+        savepoint = f"external_file_{savepoint_sequence}"
+        stats_before = dict(stats)
+        dirty_before = set(dirty_turn_ids)
+        savepoint_started = False
+        try:
+            connection.execute(f"SAVEPOINT {savepoint}")
+            savepoint_started = True
+            file_stat = path.stat()
+            key = source_state_key(provider, path)
+            source_changed = False
+            if provider == "cursor":
+                current = connection.execute(
+                    "SELECT rollout_path FROM chats WHERE thread_id=?",
+                    (f"cursor:{path.stem}",),
+                ).fetchone()
+                source_changed = current is None or (
+                    Path(str(current["rollout_path"])).resolve() != path.resolve()
+                )
+            if not source_changed and source_is_unchanged(connection, key, file_stat):
+                connection.execute(f"RELEASE {savepoint}")
+                return
+            for row, archive in parse_sessions():
+                import_external_archive(
+                    connection,
+                    row,
+                    archive,
+                    path,
+                    file_stat,
+                    now_ms,
+                    stats,
+                    dirty_turn_ids,
+                )
+            record_source_state(connection, key, file_stat, now_ms)
+            stats["rollouts_parsed"] += 1
+            connection.execute(f"RELEASE {savepoint}")
+        except Exception:
+            if savepoint_started:
+                try:
+                    connection.execute(f"ROLLBACK TO {savepoint}")
+                    connection.execute(f"RELEASE {savepoint}")
+                except sqlite3.Error:
+                    raise
+            stats.clear()
+            stats.update(stats_before)
+            dirty_turn_ids.clear()
+            dirty_turn_ids.update(dirty_before)
+            stats["source_errors"] += 1
+
+    try:
+        claude_paths = claude_transcript_paths(claude_home, limit)
+    except Exception:
+        claude_paths = []
+        stats["source_errors"] += 1
+    explicit_claude_sessions = {
+        (
+            f"{path.parent.parent.name}:subagent:{path.stem}"
+            if "subagents" in path.parts
+            else path.stem
+        )
+        for path in claude_paths
+    }
+    for path in claude_paths:
+        process_path(
+            "claude",
+            path,
+            lambda path=path: parse_claude_file(path, explicit_claude_sessions),
+        )
+
+    try:
+        cursor_paths = cursor_transcript_paths(cursor_home, limit)
+    except Exception:
+        cursor_paths = []
+        stats["source_errors"] += 1
+    for path in cursor_paths:
+        process_path(
+            "cursor",
+            path,
+            lambda path=path: [parse_cursor_file(path)],
+        )
+
+    stats.update(
+        refresh_prompt_costs(
+            connection,
+            now_ms,
+            None if refresh_all_costs else dirty_turn_ids,
+        )
+    )
+    connection.execute(
+        "INSERT INTO metadata(key, value) VALUES('last_sync_ms', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (str(now_ms),),
+    )
+    connection.commit()
+    return stats
+
+
+def merge_stats(*collections: dict[str, int]) -> dict[str, int]:
+    merged: dict[str, int] = {}
+    for collection in collections:
+        for key, value in collection.items():
+            merged[key] = merged.get(key, 0) + int(value)
+    return merged
+
+
 def sync(
     connection: sqlite3.Connection,
     state_db: Path,
@@ -1652,9 +2958,10 @@ def record_hook_prompt(connection: sqlite3.Connection, payload: dict[str, Any]) 
         connection.execute(
             """
             INSERT INTO chats(
-                thread_id, title, cwd, surface, source_kind, model, rollout_path,
-                created_at_ms, updated_at_ms, tokens_used, archived, last_seen_ms
-            ) VALUES(?, ?, ?, ?, 'user', ?, ?, ?, ?, 0, 0, ?)
+                thread_id, provider, title, cwd, surface, source_kind, model,
+                rollout_path, created_at_ms, updated_at_ms, tokens_used,
+                usage_available, archived, last_seen_ms
+            ) VALUES(?, 'codex', ?, ?, ?, 'user', ?, ?, ?, ?, 0, 1, 0, ?)
             """,
             (
                 thread_id,
@@ -1675,6 +2982,8 @@ def record_hook_prompt(connection: sqlite3.Connection, payload: dict[str, Any]) 
             {
                 "turn_id": turn_id,
                 "thread_id": thread_id,
+                "usage_available": 1,
+                "timestamp_source": "provider",
                 "submitted_at_ms": now_ms,
                 "updated_at_ms": now_ms,
                 "prompt_preview": clean_preview(prompt),
@@ -1721,8 +3030,12 @@ def run_hook(output_db: Path, payload: dict[str, Any]) -> int:
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Collect local Codex token usage")
+    parser = argparse.ArgumentParser(
+        description="Collect local Codex, Claude Code, and Cursor usage"
+    )
     parser.add_argument("--codex-home", type=Path, default=default_codex_home())
+    parser.add_argument("--claude-home", type=Path, default=default_claude_home())
+    parser.add_argument("--cursor-home", type=Path, default=default_cursor_home())
     parser.add_argument("--state-db", type=Path)
     parser.add_argument("--db", type=Path, default=default_output_db())
     parser.add_argument("--limit", type=int, default=5000)
@@ -1738,11 +3051,45 @@ def main(argv: list[str] | None = None) -> int:
             raw = sys.stdin.read()
             hook_payload = json.loads(raw) if raw.strip() else {}
             return run_hook(args.db, hook_payload)
-        state_db = choose_state_db(args.codex_home, args.state_db)
+        state_db: Path | None = None
+        try:
+            state_db = choose_state_db(args.codex_home, args.state_db)
+        except FileNotFoundError:
+            if args.state_db is not None:
+                raise
         with open_output(args.db) as connection:
-            stats = sync(connection, state_db, max(1, args.limit))
+            limit = max(1, args.limit)
+            codex_stats: dict[str, int] = {}
+            if state_db:
+                try:
+                    codex_stats = sync(connection, state_db, limit)
+                except Exception as error:
+                    connection.rollback()
+                    codex_stats = {"source_errors": 1}
+                    print(
+                        "Codex Token Monitor collector: Codex sync skipped "
+                        f"({type(error).__name__}); continuing with other providers.",
+                        file=sys.stderr,
+                    )
+            external_stats = sync_external(
+                connection,
+                args.claude_home,
+                args.cursor_home,
+                limit,
+            )
+            stats = merge_stats(codex_stats, external_stats)
         if args.json:
-            print(json.dumps({"state_db": str(state_db), "output_db": str(args.db), **stats}))
+            print(
+                json.dumps(
+                    {
+                        "state_db": str(state_db) if state_db else None,
+                        "claude_home": str(args.claude_home),
+                        "cursor_home": str(args.cursor_home),
+                        "output_db": str(args.db),
+                        **stats,
+                    }
+                )
+            )
         return 0
     except Exception as error:  # Hooks must fail closed without printing invalid JSON to stdout.
         print(f"Codex Token Monitor collector: {error}", file=sys.stderr)
