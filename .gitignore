@@ -1,0 +1,9 @@
+.DS_Store
+.build/
+.swiftpm/
+dist/
+work/
+Tests/__pycache__/
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
