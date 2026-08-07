@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -248,6 +251,83 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(row["prompt_preview"], "A live prompt")
         self.assertEqual(row["prompt_full"], "A live prompt")
         self.assertEqual(row["total_tokens"], 0)
+
+    def test_hook_main_records_prompt_without_running_full_sync(self) -> None:
+        payload = {
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "thread-live",
+            "turn_id": "turn-live",
+            "prompt": "A live prompt",
+            "model": "gpt-5.6-sol",
+        }
+        with (
+            mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))),
+            mock.patch.object(
+                collector,
+                "sync",
+                side_effect=AssertionError("hook path must not run full sync"),
+            ),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            result = collector.main(
+                [
+                    "--hook",
+                    "--state-db",
+                    str(self.state_db),
+                    "--db",
+                    str(self.output_db),
+                ]
+            )
+
+        with sqlite3.connect(self.output_db) as connection:
+            row = connection.execute(
+                "SELECT prompt_full FROM prompts WHERE turn_id='turn-live'"
+            ).fetchone()
+
+        self.assertEqual(result, 0)
+        self.assertEqual(row, ("A live prompt",))
+
+    def test_hook_main_defers_to_periodic_sync_when_database_is_locked(self) -> None:
+        payload = {
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "thread-live",
+            "turn_id": "turn-live",
+            "prompt": "A live prompt",
+        }
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))),
+            mock.patch.object(
+                collector,
+                "open_output",
+                side_effect=sqlite3.OperationalError("database is locked"),
+            ),
+            contextlib.redirect_stderr(stderr),
+        ):
+            result = collector.main(
+                [
+                    "--hook",
+                    "--state-db",
+                    str(self.state_db),
+                    "--db",
+                    str(self.output_db),
+                ]
+            )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_database_busy_recognizes_sqlite_lock_variants(self) -> None:
+        for message in (
+            "database is locked",
+            "database table is locked",
+            "database schema is locked: main",
+        ):
+            with self.subTest(message=message):
+                self.assertTrue(collector.is_database_busy(sqlite3.OperationalError(message)))
+        self.assertFalse(
+            collector.is_database_busy(sqlite3.OperationalError("disk I/O error"))
+        )
 
     def test_cost_arithmetic_is_exact_and_missing_tier_is_not_inferred(self) -> None:
         self.assertEqual(collector.token_cost_picusd(1, "0.01"), 10_000)

@@ -138,15 +138,16 @@ def choose_state_db(codex_home: Path, explicit: Path | None) -> Path:
     return max(scored)[2]
 
 
-def open_output(path: Path) -> sqlite3.Connection:
+def open_output(path: Path, timeout_seconds: float = 5.0) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(path.parent, 0o700)
-    connection = sqlite3.connect(path, timeout=5.0)
+    connection = sqlite3.connect(path, timeout=timeout_seconds)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA journal_mode = WAL")
     connection.execute("PRAGMA synchronous = NORMAL")
     connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute("PRAGMA busy_timeout = 5000")
+    busy_timeout_ms = max(0, int(timeout_seconds * 1_000))
+    connection.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
     for sqlite_file in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
         if sqlite_file.exists():
             os.chmod(sqlite_file, 0o600)
@@ -1694,6 +1695,31 @@ def record_hook_prompt(connection: sqlite3.Connection, payload: dict[str, Any]) 
     connection.commit()
 
 
+def is_database_busy(error: sqlite3.OperationalError) -> bool:
+    error_code = getattr(error, "sqlite_errorcode", None)
+    busy_codes = {
+        getattr(sqlite3, "SQLITE_BUSY", 5),
+        getattr(sqlite3, "SQLITE_LOCKED", 6),
+    }
+    if isinstance(error_code, int) and error_code & 0xFF in busy_codes:
+        return True
+    message = str(error).lower()
+    return "database" in message and "locked" in message
+
+
+def run_hook(output_db: Path, payload: dict[str, Any]) -> int:
+    if payload.get("hook_event_name") != "UserPromptSubmit":
+        return 0
+    try:
+        with open_output(output_db, timeout_seconds=0.25) as connection:
+            record_hook_prompt(connection, payload)
+    except sqlite3.OperationalError as error:
+        if is_database_busy(error):
+            return 0
+        raise
+    return 0
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Collect local Codex token usage")
     parser.add_argument("--codex-home", type=Path, default=default_codex_home())
@@ -1708,16 +1734,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv or sys.argv[1:])
     try:
-        hook_payload: dict[str, Any] | None = None
         if args.hook:
             raw = sys.stdin.read()
             hook_payload = json.loads(raw) if raw.strip() else {}
+            return run_hook(args.db, hook_payload)
         state_db = choose_state_db(args.codex_home, args.state_db)
         with open_output(args.db) as connection:
             stats = sync(connection, state_db, max(1, args.limit))
-            if hook_payload:
-                record_hook_prompt(connection, hook_payload)
-        if args.json and not args.hook:
+        if args.json:
             print(json.dumps({"state_db": str(state_db), "output_db": str(args.db), **stats}))
         return 0
     except Exception as error:  # Hooks must fail closed without printing invalid JSON to stdout.
