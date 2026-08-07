@@ -20,7 +20,13 @@ struct OverviewView: View {
     @ObservedObject var store: UsageStore
 
     private var visibleTotal: Int64 {
-        store.chats.reduce(0) { $0 + $1.tokens }
+        store.chats.reduce(0) { total, chat in
+            total + (chat.tokensAvailable ? chat.tokens : 0)
+        }
+    }
+
+    private var visibleTokensAvailable: Bool {
+        store.chats.contains { $0.tokensAvailable }
     }
 
     private var visibleCostPicoUSD: Int64 {
@@ -38,11 +44,16 @@ struct OverviewView: View {
     var body: some View {
         VStack(spacing: 0) {
             HeaderView(
-                title: "Codex Meter",
-                subtitle: "Token e costo API delle ultime 5 chat"
+                title: "AI Token Meter",
+                subtitle: "Codex, Claude Code e Cursor · ultime 5 chat"
             ) {
                 VStack(alignment: .trailing, spacing: 8) {
-                    TokenBadge(value: visibleTotal, tint: .accentColor)
+                    TokenBadge(
+                        value: visibleTotal,
+                        tint: .accentColor,
+                        available: visibleTokensAvailable,
+                        partial: visibleTokensAvailable && store.chats.contains { !$0.tokensAvailable }
+                    )
                     CostBadge(
                         picoUSD: visibleCostPicoUSD,
                         pricedCount: visiblePricedPromptCount,
@@ -57,7 +68,7 @@ struct OverviewView: View {
                 ContentUnavailableView(
                     "Nessun dato disponibile",
                     systemImage: "gauge.with.dots.needle.0percent",
-                    description: Text("Il collector cercherà le chat locali di Codex al prossimo aggiornamento.")
+                    description: Text("Il collector cercherà le chat locali di Codex, Claude Code e Cursor al prossimo aggiornamento.")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -101,14 +112,22 @@ struct ChatDetailView: View {
                     Text(chat.title)
                         .font(.title3.bold())
                         .lineLimit(2)
-                    Text("\(chat.promptCount) domande")
-                        .font(.body)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        ProviderBadge(provider: chat.provider)
+                        Text("\(chat.promptCount) prompt")
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Spacer()
                 VStack(alignment: .trailing, spacing: 8) {
-                    TokenBadge(value: chat.tokens, tint: .orange)
+                    TokenBadge(
+                        value: chat.tokens,
+                        tint: .orange,
+                        available: chat.tokensAvailable,
+                        partial: false
+                    )
                     CostBadge(
                         picoUSD: chat.tokenCostPicoUSD,
                         pricedCount: chat.pricedPromptCount,
@@ -120,15 +139,20 @@ struct ChatDetailView: View {
             .padding(18)
 
             HStack(spacing: 12) {
-                MetricCard(label: "Input", value: chat.inputTokens, color: .blue)
-                MetricCard(label: "In cache", value: chat.cachedInputTokens, color: .green)
-                MetricCard(label: "Output", value: chat.outputTokens, color: .purple)
-                MetricCard(label: "Ragionamento", value: chat.reasoningTokens, color: .orange)
+                MetricCard(label: "Input", value: chat.inputTokens, color: .blue, available: chat.tokensAvailable)
+                MetricCard(label: "In cache", value: chat.cachedInputTokens, color: .green, available: chat.tokensAvailable)
+                MetricCard(label: "Output", value: chat.outputTokens, color: .purple, available: chat.tokensAvailable)
+                MetricCard(
+                    label: "Ragionamento",
+                    value: chat.reasoningTokens,
+                    color: .orange,
+                    available: chat.tokensAvailable && chat.provider.lowercased() == "codex"
+                )
             }
             .padding(.horizontal, 18)
 
             Label(
-                "Costo token API in USD; non equivale ai crediti ChatGPT e non include eventuali costi dei tool.",
+                "I costi appaiono solo con token, modello e tariffa riconciliabili; non equivalgono ai crediti degli abbonamenti e non includono i tool.",
                 systemImage: "info.circle.fill"
             )
             .font(.callout.weight(.medium))
@@ -187,7 +211,7 @@ struct ChatRow: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 12)
                     .fill(Color.accentColor.opacity(0.16))
-                Image(systemName: "bubble.left.and.bubble.right.fill")
+                Image(systemName: providerIcon)
                     .font(.title3)
                     .foregroundStyle(Color.accentColor)
             }
@@ -204,7 +228,8 @@ struct ChatRow: View {
                     } icon: {
                         Image(systemName: "clock")
                     }
-                    Text("\(chat.promptCount) domande")
+                    Text("\(chat.promptCount) prompt")
+                    ProviderBadge(provider: chat.provider)
                     ModelBadge(model: chat.model)
                 }
                 .font(.callout)
@@ -214,7 +239,12 @@ struct ChatRow: View {
 
             Spacer(minLength: 8)
             VStack(alignment: .trailing, spacing: 7) {
-                TokenBadge(value: chat.tokens, tint: .orange)
+                TokenBadge(
+                    value: chat.tokens,
+                    tint: .orange,
+                    available: chat.tokensAvailable,
+                    partial: false
+                )
                 CostBadge(
                     picoUSD: chat.tokenCostPicoUSD,
                     pricedCount: chat.pricedPromptCount,
@@ -233,6 +263,14 @@ struct ChatRow: View {
         }
         .contentShape(Rectangle())
     }
+
+    private var providerIcon: String {
+        switch chat.provider.lowercased() {
+        case "claude": return "sparkles"
+        case "cursor": return "cursorarrow.rays"
+        default: return "bubble.left.and.bubble.right.fill"
+        }
+    }
 }
 
 struct PromptRow: View {
@@ -241,12 +279,19 @@ struct PromptRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             HStack(alignment: .center, spacing: 12) {
-                Text("DOMANDA")
+                Text("PROMPT")
                     .font(.caption.bold())
                     .foregroundStyle(.secondary)
-                Text(prompt.submittedAt, style: .time)
-                    .font(.callout.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                if prompt.timestampSource == "provider" {
+                    Text(prompt.submittedAt, style: .time)
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Ora N/D")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .help("Il transcript locale di Cursor conserva l'ordine, ma non l'ora dei singoli messaggi.")
+                }
                 Spacer()
             }
 
@@ -259,10 +304,15 @@ struct PromptRow: View {
                 .lineLimit(5)
 
             HStack(spacing: 12) {
-                MetricCard(label: "Input", value: prompt.inputTokens, color: .blue)
-                MetricCard(label: "In cache", value: prompt.cachedInputTokens, color: .green)
-                MetricCard(label: "Output", value: prompt.outputTokens, color: .purple)
-                MetricCard(label: "Ragionamento", value: prompt.reasoningTokens, color: .orange)
+                MetricCard(label: "Input", value: prompt.inputTokens, color: .blue, available: prompt.tokensAvailable)
+                MetricCard(label: "In cache", value: prompt.cachedInputTokens, color: .green, available: prompt.tokensAvailable)
+                MetricCard(label: "Output", value: prompt.outputTokens, color: .purple, available: prompt.tokensAvailable)
+                MetricCard(
+                    label: "Ragionamento",
+                    value: prompt.reasoningTokens,
+                    color: .orange,
+                    available: prompt.tokensAvailable && prompt.provider.lowercased() == "codex"
+                )
             }
 
             HStack {
@@ -270,7 +320,7 @@ struct PromptRow: View {
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("\(TokenFormat.full(prompt.totalTokens)) token")
+                Text(prompt.tokensAvailable ? "\(TokenFormat.full(prompt.totalTokens)) token" : "N/D")
                     .font(.headline.monospacedDigit())
                     .foregroundStyle(.orange)
             }
@@ -312,15 +362,23 @@ struct PromptRow: View {
 struct TokenBadge: View {
     let value: Int64
     let tint: Color
+    let available: Bool
+    let partial: Bool
 
     var body: some View {
-        Text("\(TokenFormat.compact(value)) tok")
+        Text(label)
             .font(.headline.monospacedDigit().bold())
             .foregroundStyle(tint)
             .padding(.horizontal, 11)
             .padding(.vertical, 7)
             .background(tint.opacity(0.12), in: Capsule())
-            .accessibilityLabel("\(TokenFormat.full(value)) token")
+            .accessibilityLabel(available ? "\(TokenFormat.full(value)) token" : "Token non disponibili")
+    }
+
+    private var label: String {
+        guard available else { return "Token N/D" }
+        let amount = "\(TokenFormat.compact(value)) tok"
+        return partial ? "Parziale \(amount)" : amount
     }
 }
 
@@ -349,8 +407,8 @@ struct CostBadge: View {
             .fixedSize(horizontal: true, vertical: false)
             .help(
                 isComplete
-                    ? "Costo token API completo per \(pricedCount) domande."
-                    : "Costo disponibile per \(pricedCount) domande su \(totalCount); il totale chat non viene stimato."
+                    ? "Costo token API completo per \(pricedCount) prompt."
+                    : "Costo disponibile per \(pricedCount) prompt su \(totalCount); il totale chat non viene stimato."
             )
     }
 }
@@ -369,6 +427,31 @@ struct ModelBadge: View {
     }
 }
 
+struct ProviderBadge: View {
+    let provider: String
+
+    private var presentation: (label: String, icon: String, color: Color) {
+        switch provider.lowercased() {
+        case "claude":
+            return ("Claude Code", "sparkles", .orange)
+        case "cursor":
+            return ("Cursor", "cursorarrow.rays", .purple)
+        default:
+            return ("Codex", "terminal.fill", .green)
+        }
+    }
+
+    var body: some View {
+        Label(presentation.label, systemImage: presentation.icon)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(presentation.color)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(presentation.color.opacity(0.12), in: Capsule())
+            .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
 struct PromptConfigurationBadges: View {
     let prompt: PromptUsage
 
@@ -379,6 +462,7 @@ struct PromptConfigurationBadges: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
+                ProviderBadge(provider: prompt.provider)
                 ModelBadge(model: prompt.model)
                 HStack(spacing: 8) {
                     EffortBadge(effort: prompt.reasoningEffort)
@@ -390,6 +474,7 @@ struct PromptConfigurationBadges: View {
 
     @ViewBuilder
     private var badges: some View {
+        ProviderBadge(provider: prompt.provider)
         ModelBadge(model: prompt.model)
         EffortBadge(effort: prompt.reasoningEffort)
         SpeedBadge(serviceTier: prompt.serviceTier)
@@ -415,7 +500,7 @@ struct SpeedBadge: View {
     private var presentation: (label: String, color: Color) {
         switch serviceTier.lowercased() {
         case "priority", "fast":
-            return ("Velocità · FAST 1,5×", .orange)
+            return ("Velocità · FAST", .orange)
         case "default", "standard":
             return ("Velocità · STANDARD", .green)
         case "":
@@ -450,13 +535,14 @@ struct MetricCard: View {
     let label: String
     let value: Int64
     let color: Color
+    let available: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(label)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
-            Text(TokenFormat.full(value))
+            Text(available ? TokenFormat.full(value) : "N/D")
                 .font(.callout.monospacedDigit().bold())
                 .foregroundStyle(color)
                 .lineLimit(1)
@@ -480,7 +566,12 @@ struct FooterView: View {
         VStack(spacing: 0) {
             Divider()
             HStack {
-                if let error = store.errorMessage {
+                if store.isRefreshing {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Aggiornamento…")
+                        .foregroundStyle(.secondary)
+                } else if let error = store.errorMessage {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                         .lineLimit(2)
@@ -497,6 +588,7 @@ struct FooterView: View {
                 .buttonStyle(.borderless)
                 .controlSize(.large)
                 .help("Aggiorna")
+                .disabled(store.isRefreshing)
                 Button("Esci") {
                     NSApplication.shared.terminate(nil)
                 }

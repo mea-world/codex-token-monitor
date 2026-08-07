@@ -8,7 +8,7 @@ struct CodexTokenMonitorApp: App {
     @StateObject private var store = UsageStore()
 
     var body: some Scene {
-        MenuBarExtra("Codex Meter", systemImage: "gauge.with.dots.needle.bottom.50percent") {
+        MenuBarExtra("AI Token Meter", systemImage: "gauge.with.dots.needle.bottom.50percent") {
             MonitorRootView(store: store)
                 .frame(width: 640, height: 720)
                 .environment(\.dynamicTypeSize, .xLarge)
@@ -19,6 +19,7 @@ struct CodexTokenMonitorApp: App {
 
 struct ChatUsage: Identifiable, Hashable {
     let id: String
+    let provider: String
     let title: String
     let updatedAt: Date
     let tokens: Int64
@@ -31,12 +32,16 @@ struct ChatUsage: Identifiable, Hashable {
     let promptCount: Int
     let pricedPromptCount: Int
     let tokenCostPicoUSD: Int64
+    let tokensAvailable: Bool
 }
 
 struct PromptUsage: Identifiable, Hashable {
     let id: String
+    let provider: String
     let preview: String
     let submittedAt: Date
+    let timestampSource: String
+    let tokensAvailable: Bool
     let totalTokens: Int64
     let inputTokens: Int64
     let cachedInputTokens: Int64
@@ -56,6 +61,7 @@ final class UsageStore: ObservableObject {
     @Published private(set) var prompts: [PromptUsage] = []
     @Published private(set) var lastRefresh: Date?
     @Published private(set) var errorMessage: String?
+    @Published private(set) var isRefreshing = false
     @Published var selectedChat: ChatUsage?
 
     private var timer: Timer?
@@ -68,17 +74,24 @@ final class UsageStore: ObservableObject {
     }
 
     func refresh() {
-        CollectorRunner.run()
-        do {
-            chats = try UsageDatabase.loadChats(limit: 5)
-            if let selectedChat {
-                prompts = try UsageDatabase.loadPrompts(threadID: selectedChat.id, limit: 20)
-                self.selectedChat = chats.first(where: { $0.id == selectedChat.id }) ?? selectedChat
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        Task {
+            let collection = await Task.detached(priority: .utility) {
+                CollectorRunner.run()
+            }.value
+            defer { isRefreshing = false }
+            do {
+                chats = try UsageDatabase.loadChats(limit: 5)
+                if let selectedChat {
+                    prompts = try UsageDatabase.loadPrompts(threadID: selectedChat.id, limit: 20)
+                    self.selectedChat = chats.first(where: { $0.id == selectedChat.id }) ?? selectedChat
+                }
+                lastRefresh = Date()
+                errorMessage = collection.warning
+            } catch {
+                errorMessage = error.localizedDescription
             }
-            lastRefresh = Date()
-            errorMessage = nil
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 
@@ -111,21 +124,41 @@ enum MonitorPaths {
 }
 
 enum CollectorRunner {
-    static func run() {
+    struct Result: Sendable {
+        let warning: String?
+    }
+
+    static func run() -> Result {
         guard let script = Bundle.module.url(forResource: "collector", withExtension: "py") else {
-            return
+            return Result(warning: "Collector incorporato non trovato.")
         }
         let process = Process()
+        let output = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = [script.path]
-        process.standardOutput = FileHandle.nullDevice
+        process.arguments = [script.path, "--json"]
+        process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         do {
             try process.run()
             process.waitUntilExit()
         } catch {
-            return
+            return Result(warning: "Impossibile avviare il collector locale.")
         }
+        guard process.terminationStatus == 0 else {
+            return Result(warning: "Il collector non ha completato l'aggiornamento.")
+        }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        guard
+            let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return Result(warning: "Risposta non valida dal collector locale.")
+        }
+        let sourceErrors = (payload["source_errors"] as? NSNumber)?.intValue ?? 0
+        return Result(
+            warning: sourceErrors > 0
+                ? "Aggiornamento parziale: \(sourceErrors) sorgenti locali non sono state lette."
+                : nil
+        )
     }
 }
 
@@ -137,9 +170,9 @@ enum UsageDatabase {
         return try withDatabase { database in
             let sql = """
                 SELECT
-                    thread_id, title, updated_at_ms, tokens_used,
+                    thread_id, provider, title, updated_at_ms, tokens_used,
                     input_tokens, cached_input_tokens, output_tokens,
-                    reasoning_output_tokens, model, cwd,
+                    reasoning_output_tokens, model, cwd, usage_available,
                     (SELECT COUNT(*) FROM prompts p WHERE p.thread_id = chats.thread_id) AS prompt_count,
                     (
                         SELECT COUNT(*)
@@ -177,18 +210,20 @@ enum UsageDatabase {
                 result.append(
                     ChatUsage(
                         id: text(statement, 0),
-                        title: text(statement, 1),
-                        updatedAt: Date(timeIntervalSince1970: Double(sqlite3_column_int64(statement, 2)) / 1000),
-                        tokens: sqlite3_column_int64(statement, 3),
-                        inputTokens: sqlite3_column_int64(statement, 4),
-                        cachedInputTokens: sqlite3_column_int64(statement, 5),
-                        outputTokens: sqlite3_column_int64(statement, 6),
-                        reasoningTokens: sqlite3_column_int64(statement, 7),
-                        model: text(statement, 8),
-                        cwd: text(statement, 9),
-                        promptCount: Int(sqlite3_column_int(statement, 10)),
-                        pricedPromptCount: Int(sqlite3_column_int(statement, 11)),
-                        tokenCostPicoUSD: sqlite3_column_int64(statement, 12)
+                        provider: text(statement, 1),
+                        title: text(statement, 2),
+                        updatedAt: Date(timeIntervalSince1970: Double(sqlite3_column_int64(statement, 3)) / 1000),
+                        tokens: sqlite3_column_int64(statement, 4),
+                        inputTokens: sqlite3_column_int64(statement, 5),
+                        cachedInputTokens: sqlite3_column_int64(statement, 6),
+                        outputTokens: sqlite3_column_int64(statement, 7),
+                        reasoningTokens: sqlite3_column_int64(statement, 8),
+                        model: text(statement, 9),
+                        cwd: text(statement, 10),
+                        promptCount: Int(sqlite3_column_int(statement, 12)),
+                        pricedPromptCount: Int(sqlite3_column_int(statement, 13)),
+                        tokenCostPicoUSD: sqlite3_column_int64(statement, 14),
+                        tokensAvailable: sqlite3_column_int(statement, 11) != 0
                     )
                 )
             }
@@ -202,7 +237,8 @@ enum UsageDatabase {
         }
         return try withDatabase { database in
             let sql = """
-                SELECT p.turn_id, p.prompt_preview, p.submitted_at_ms, p.total_tokens,
+                SELECT p.turn_id, c.provider, p.prompt_preview, p.submitted_at_ms,
+                       p.timestamp_source, p.usage_available, p.total_tokens,
                        p.input_tokens, p.cached_input_tokens, p.output_tokens,
                        p.reasoning_output_tokens,
                        COALESCE(NULLIF(p.model, ''), c.model) AS model,
@@ -239,19 +275,22 @@ enum UsageDatabase {
                 result.append(
                     PromptUsage(
                         id: text(statement, 0),
-                        preview: text(statement, 1),
-                        submittedAt: Date(timeIntervalSince1970: Double(sqlite3_column_int64(statement, 2)) / 1000),
-                        totalTokens: sqlite3_column_int64(statement, 3),
-                        inputTokens: sqlite3_column_int64(statement, 4),
-                        cachedInputTokens: sqlite3_column_int64(statement, 5),
-                        outputTokens: sqlite3_column_int64(statement, 6),
-                        reasoningTokens: sqlite3_column_int64(statement, 7),
-                        model: text(statement, 8),
-                        reasoningEffort: text(statement, 9),
-                        serviceTier: text(statement, 10),
-                        costStatus: text(statement, 11),
-                        costStatusDetail: text(statement, 12),
-                        tokenCostPicoUSD: optionalInt64(statement, 13)
+                        provider: text(statement, 1),
+                        preview: text(statement, 2),
+                        submittedAt: Date(timeIntervalSince1970: Double(sqlite3_column_int64(statement, 3)) / 1000),
+                        timestampSource: text(statement, 4),
+                        tokensAvailable: sqlite3_column_int(statement, 5) != 0,
+                        totalTokens: sqlite3_column_int64(statement, 6),
+                        inputTokens: sqlite3_column_int64(statement, 7),
+                        cachedInputTokens: sqlite3_column_int64(statement, 8),
+                        outputTokens: sqlite3_column_int64(statement, 9),
+                        reasoningTokens: sqlite3_column_int64(statement, 10),
+                        model: text(statement, 11),
+                        reasoningEffort: text(statement, 12),
+                        serviceTier: text(statement, 13),
+                        costStatus: text(statement, 14),
+                        costStatusDetail: text(statement, 15),
+                        tokenCostPicoUSD: optionalInt64(statement, 16)
                     )
                 )
             }
